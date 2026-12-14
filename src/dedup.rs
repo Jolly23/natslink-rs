@@ -1,23 +1,62 @@
-//! Shared, bounded FIFO deduplication, matching Go natslink v1.8.3.
+//! Shared, bounded FIFO deduplication, matching Go natslink v1.9.0.
 
 use rapidhash::v3::{rapidhash_v3_seeded, RapidSecrets};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const DEFAULT_ENTRIES: usize = 4096;
 
-#[derive(Clone, Copy, Default)]
-struct Entry {
-    key: u64,
-    at: u64,
+/// Fast per-instance seeded 64-bit SplitMix64 mixer for pre-hashed `rapidhash`
+/// values and caller-supplied `u64` keys, avoiding standard `HashMap` SipHash-1-3
+/// overhead inside the shared mutex while spreading sequential integer keys.
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut x = self.0;
+        for &b in bytes {
+            x = (x ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = x;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let x = (i ^ self.0 ^ (i >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let y = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = y ^ (y >> 31);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeyBuildHasher {
+    seed: u64,
+}
+
+impl BuildHasher for KeyBuildHasher {
+    type Hasher = KeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> KeyHasher {
+        KeyHasher(self.seed)
+    }
 }
 
 struct State {
-    ring: Vec<Entry>,
+    ring_keys: Box<[u64]>,
+    ring_at: Box<[u64]>, // empty in capacity-only mode (window == 0), halving ring memory
     next: usize,
     filled: usize,
-    seen: HashMap<u64, usize>,
+    seen: HashMap<u64, usize, KeyBuildHasher>,
 }
 
 /// Remembers the most recently inserted distinct 64-bit keys in a fixed FIFO.
@@ -41,6 +80,11 @@ impl DedupSet {
         } else {
             entries
         };
+        let ring_at = if window.is_zero() {
+            Vec::new().into_boxed_slice()
+        } else {
+            vec![0_u64; entries].into_boxed_slice()
+        };
         Self {
             // Randomize both seed and secrets; fixed-secret variants permit trivial
             // seed-independent collisions. The entire payload is hashed.
@@ -49,10 +93,19 @@ impl DedupSet {
             window,
             base: Instant::now(),
             state: Mutex::new(State {
-                ring: vec![Entry::default(); entries],
+                ring_keys: vec![0_u64; entries].into_boxed_slice(),
+                ring_at,
                 next: 0,
                 filled: 0,
-                seen: HashMap::with_capacity(entries),
+                // Pre-size 2x so `items <= full_capacity / 2`: hashbrown then clears
+                // deletion tombstones via zero-allocation `rehash_in_place` instead of
+                // doubling the table on the heap during live traffic.
+                seen: HashMap::with_capacity_and_hasher(
+                    entries.saturating_mul(2),
+                    KeyBuildHasher {
+                        seed: rand::random(),
+                    },
+                ),
             }),
         }
     }
@@ -71,6 +124,10 @@ impl DedupSet {
     }
 
     /// Reports whether a caller-computed key is present, inserting it on a miss.
+    ///
+    /// Custom keys bypass `rapidhash` and enter an internal hash table backed by a fast
+    /// non-cryptographic 64-bit mixer rather than SipHash; caller-supplied keys should
+    /// already be well-distributed 64-bit hashes (not untrusted adversarial values).
     pub fn seen_key(&self, key: u64) -> bool {
         let now = if self.window.is_zero() {
             0
@@ -86,26 +143,37 @@ impl DedupSet {
 
     fn seen_key_at(&self, key: u64, now: u64) -> bool {
         let mut st = self.state.lock().unwrap();
+        let window_ns = self.window.as_nanos();
         if let Some(&slot) = st.seen.get(&key) {
-            if self.window.is_zero()
-                || Duration::from_nanos(now.saturating_sub(st.ring[slot].at)) <= self.window
-            {
+            if window_ns == 0 || u128::from(now.saturating_sub(st.ring_at[slot])) <= window_ns {
                 return true;
             }
         }
         let slot = st.next;
         if st.filled == self.entries {
-            let old = st.ring[slot].key;
-            // An expired key may already have been reinserted in a newer slot.
-            if st.seen.get(&old) == Some(&slot) {
-                st.seen.remove(&old);
+            let old = st.ring_keys[slot];
+            // An expired key may already have been reinserted in a newer slot;
+            // skipping `old == key` avoids removing a mapping we overwrite next.
+            if old != key {
+                if let Entry::Occupied(e) = st.seen.entry(old) {
+                    if *e.get() == slot {
+                        e.remove();
+                    }
+                }
             }
         } else {
             st.filled += 1;
         }
-        st.ring[slot] = Entry { key, at: now };
+        st.ring_keys[slot] = key;
+        if window_ns != 0 {
+            st.ring_at[slot] = now;
+        }
         st.seen.insert(key, slot);
-        st.next = (slot + 1) % self.entries;
+        st.next = if slot + 1 == self.entries {
+            0
+        } else {
+            slot + 1
+        };
         false
     }
 }
@@ -155,6 +223,15 @@ mod tests {
         assert!(!d.seen_key_at(3, 13)); // overwrite stale slot 0
         assert!(d.seen_key_at(1, 14));
         assert!(!d.seen_key_at(1, 22)); // hits did not refresh time
+    }
+
+    #[test]
+    fn single_slot_expiry_overwrites_own_key_cleanly() {
+        let d = DedupSet::new(1, Duration::from_nanos(10));
+        assert!(!d.seen_key_at(42, 0));
+        assert!(d.seen_key_at(42, 5));
+        assert!(!d.seen_key_at(42, 15));
+        assert!(d.seen_key_at(42, 20));
     }
 
     #[test]

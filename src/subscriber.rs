@@ -2,25 +2,25 @@
 //! constructor holds one connection per endpoint and shares one worker pool). Mirrors the Go
 //! `subscriber.go`: three dispatch modes, the Gate, Pause / Resume (v1.5.0), merged cross-endpoint stats.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_nats::{Client, Message};
 use futures::future::BoxFuture;
 use futures::StreamExt;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
 use crate::link::{Link, SetupFn, StatsHook, SubRejectedFn};
 use crate::mirror::{mirror_endpoint_name, validate_mirror_urls};
-use crate::redact::redact_error;
+use crate::runtime::TaskRuntime;
 use crate::{
-    DedupSet, Error, Options, Stats, DEFAULT_QUEUE_SIZE, DEFAULT_WORKERS, REBUILD_BACKOFF,
-    REBUILD_BACKOFF_MAX, STOP_GRACE,
+    DedupSet, Error, Options, RuntimeOptions, Stats, DEFAULT_QUEUE_SIZE, DEFAULT_WORKERS,
+    REBUILD_BACKOFF, REBUILD_BACKOFF_MAX, STOP_GRACE,
 };
 
 /// Subscription message callback.
@@ -38,13 +38,20 @@ use crate::{
 /// returning without copying.
 pub type Handler = Arc<dyn Fn(Message) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Synchronous message callback that avoids boxing a future per message when the handler needs
+/// no `.await` (e.g. protobuf decoding, deduplication or channel fan-out). Construct via
+/// [`handler_sync`] and [`SubscriberOptions::new_sync`].
+pub type SyncHandler = Arc<dyn Fn(Message) + Send + Sync>;
+
 /// Callback gate: called once per message at the delivery entry; `false` drops the message on the
 /// spot and counts it (`Stats::gated`). Runs on the NATS delivery task, so it must be
 /// concurrency-safe and very cheap (an atomic load at most).
 pub type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Optional content key. `None` bypasses dedup for this message. Called after Gate;
-/// keep it fast and concurrency-safe. Keys in a shared set must use one key space.
+/// keep it fast and concurrency-safe. Keys in a shared set must use one key space and
+/// should already be well-distributed 64-bit hashes (custom keys bypass `rapidhash` and
+/// use a fast non-cryptographic table mixer rather than SipHash).
 pub type DedupKey = Arc<dyn Fn(&Message) -> Option<u64> + Send + Sync>;
 
 /// Convenience wrapper that turns an `Fn(Message) -> impl Future` into a [`Handler`].
@@ -56,6 +63,15 @@ where
     Arc::new(move |m| Box::pin(f(m)))
 }
 
+/// Convenience wrapper that turns a synchronous `Fn(Message)` into a zero-allocation
+/// [`SyncHandler`] for [`SubscriberOptions::new_sync`].
+pub fn handler_sync<F>(f: F) -> SyncHandler
+where
+    F: Fn(Message) + Send + Sync + 'static,
+{
+    Arc::new(f)
+}
+
 /// Dispatch mode (the three settings of the Go `Workers` field).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workers {
@@ -63,8 +79,9 @@ pub enum Workers {
     /// blocks the delivery task; when it cannot keep up, new messages are dropped and counted
     /// (`Stats::dropped`, so backpressure is visible). `Pool(0)` = the defaults.
     Pool(usize),
-    /// Synchronous: the callback runs directly on the NATS delivery task. Lowest latency; only
-    /// suitable for non-blocking, very light handlers.
+    /// Synchronous: the delivery task waits for the callback before reading again.
+    /// It runs inline by default; a distinct `RuntimeOptions::callbacks` runtime
+    /// receives an awaited task instead. Only suitable for very light handlers.
     Sync,
     /// Per-message: every message is `tokio::spawn`ed as its own task. Unbounded concurrency and
     /// **no backpressure signal at all**. Choose it only for traffic where most messages are cheap
@@ -82,8 +99,12 @@ impl Default for Workers {
 #[derive(Clone)]
 pub struct SubscriberOptions {
     pub options: Options,
-    /// Required. Message callback (concurrency contract in [`Handler`]).
+    /// Asynchronous message callback (concurrency contract in [`Handler`]). Ignored when
+    /// `sync_handler` is `Some` (see [`SubscriberOptions::new_sync`]).
     pub handler: Handler,
+    /// Optional zero-allocation synchronous callback taking precedence over `handler`. Prefer
+    /// [`SubscriberOptions::new_sync`] + [`handler_sync`] when the callback performs no `.await`.
+    pub sync_handler: Option<SyncHandler>,
     /// Optional gate, see [`Gate`]. `None` = always pass. Evaluated before enqueue / dispatch,
     /// identically in all three modes.
     pub gate: Option<Gate>,
@@ -91,6 +112,7 @@ pub struct SubscriberOptions {
     /// first copy remains marked seen. With no custom key, empty payloads bypass it.
     pub dedup: Option<Arc<DedupSet>>,
     /// Custom key requires `dedup`; `None` from the callback bypasses dedup.
+    /// Returned keys should already be well-distributed 64-bit hashes (see [`DedupSet::seen_key`]).
     pub dedup_key: Option<DedupKey>,
     pub workers: Workers,
     /// Buffer length of the worker-pool queue (backpressure bound); 0 = default 4096. A mirrored
@@ -112,6 +134,24 @@ impl SubscriberOptions {
         SubscriberOptions {
             options,
             handler,
+            sync_handler: None,
+            gate: None,
+            dedup: None,
+            dedup_key: None,
+            workers: Workers::default(),
+            queue_size: 0,
+            queue_group: String::new(),
+            pending_msg_limit: 0,
+        }
+    }
+
+    /// Creates options backed by a synchronous [`SyncHandler`], avoiding per-message
+    /// `BoxFuture` heap allocations in `Pool` and same-runtime `Sync` dispatch modes.
+    pub fn new_sync(options: Options, sync_handler: SyncHandler) -> Self {
+        SubscriberOptions {
+            options,
+            handler: handler(|_| async {}),
+            sync_handler: Some(sync_handler),
             gate: None,
             dedup: None,
             dedup_key: None,
@@ -123,42 +163,148 @@ impl SubscriberOptions {
     }
 }
 
+#[derive(Clone)]
+enum Callback {
+    Async(Handler),
+    Sync(SyncHandler),
+}
+
+struct IdleWorkers {
+    /// LIFO stack of parked worker indices so steady traffic reuses one warm worker
+    /// while bursts cascade wakeups across idle workers on demand.
+    stack: Vec<usize>,
+    parked: Box<[bool]>,
+}
+
+pub(crate) struct PoolState {
+    cap: usize,
+    tx: mpsc::Sender<Message>,
+    rx: Mutex<mpsc::Receiver<Message>>,
+    idle_count: AtomicUsize,
+    waking: AtomicBool,
+    idle: Mutex<IdleWorkers>,
+    notify: Box<[Notify]>,
+}
+
+impl PoolState {
+    fn new(workers: usize, cap: usize) -> Arc<Self> {
+        let (tx, rx) = mpsc::channel(cap);
+        Arc::new(Self {
+            cap,
+            tx,
+            rx: Mutex::new(rx),
+            idle_count: AtomicUsize::new(0),
+            waking: AtomicBool::new(false),
+            idle: Mutex::new(IdleWorkers {
+                stack: Vec::with_capacity(workers),
+                parked: vec![false; workers].into_boxed_slice(),
+            }),
+            notify: (0..workers)
+                .map(|_| Notify::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        })
+    }
+
+    #[inline]
+    fn try_wake_one(&self) {
+        if !self.waking.load(Ordering::Relaxed) && self.idle_count.load(Ordering::Relaxed) > 0 {
+            let wake = {
+                let mut idle = self.idle.lock().unwrap();
+                if self.waking.load(Ordering::Relaxed) {
+                    None
+                } else if let Some(id) = idle.stack.pop() {
+                    idle.parked[id] = false;
+                    self.idle_count.fetch_sub(1, Ordering::Relaxed);
+                    self.waking.store(true, Ordering::Release);
+                    Some(id)
+                } else {
+                    None
+                }
+            };
+            if let Some(id) = wake {
+                self.notify[id].notify_one();
+            }
+        }
+    }
+}
+
 enum Dispatch {
-    Pool {
-        tx: mpsc::Sender<Message>,
-        cap: usize,
-    },
+    Pool(Arc<PoolState>),
     Sync,
     PerMessage,
 }
 
+#[derive(Default)]
+struct CancelFlag {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelFlag {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 struct Reader {
-    cancel: CancellationToken,
+    cancel: Arc<CancelFlag>,
     join: JoinHandle<()>,
 }
 
+#[derive(Default)]
+struct EndpointSubState {
+    /// The most recent connection whose setup succeeded (it may not yet have been swapped into
+    /// `link.client` by a rebuild; during those few microseconds `resume` finds it here).
+    conn: Option<Client>,
+    generation: Option<u64>,
+    epoch: u64,
+    rejection_retry: Option<CancellationToken>,
+    /// The live reader task (None while paused or diverged).
+    reader: Option<Reader>,
+}
+
 /// Pause, resume and each link's setup all read and write the subscription handles; this lock
-/// serializes the three.
+/// serializes the three. Indexed directly by `0..links.len()` instead of heap hash maps.
 struct SubState {
     paused: bool,
-    /// The most recent connection whose setup succeeded, per link (it may not yet have been swapped
-    /// into link.client by the rebuild; during those few microseconds resume can only find it here).
-    conns: HashMap<usize, Client>,
-    generations: HashMap<usize, u64>,
-    epochs: HashMap<usize, u64>,
-    rejection_retries: HashMap<usize, CancellationToken>,
-    rejections: HashMap<usize, u32>,
-    /// The live reader task per link (empty while paused).
-    readers: HashMap<usize, Reader>,
+    endpoints: Box<[EndpointSubState]>,
     /// Whether the reconcile task is running (same semantics as Go v1.5.1, see `Inner::heal`).
     healing: bool,
 }
 
 struct Inner {
+    io: Arc<TaskRuntime>,
+    callbacks: TaskRuntime,
+    /// True when communication and callbacks share the same Tokio runtime, avoiding
+    /// per-message `Handle` clones and thread-local lookups on `Sync`/`PerMessage`.
+    same_callback_runtime: AtomicBool,
     links: Vec<Arc<Link>>,
+    /// Per-endpoint consecutive server-side subscription rejections, kept atomic so the
+    /// data-plane reader never acquires the control-plane `state` lock to reset backoff.
+    rejections: Box<[AtomicU32]>,
     topic: String,
     queue_group: String,
-    handler: Handler,
+    callback: Callback,
     gate: Option<Gate>,
     dedup: Option<Arc<DedupSet>>,
     dedup_key: Option<DedupKey>,
@@ -169,14 +315,17 @@ struct Inner {
     lifecycle: std::sync::Mutex<bool>,
     /// Shutdown outlives any caller that cancels its Stop future.
     stop_done: CancellationToken,
-    rx: Option<Arc<AsyncMutex<mpsc::Receiver<Message>>>>,
+    pool: Option<Arc<PoolState>>,
     done: CancellationToken,
+    /// Lock-free mirror of `done` so hot-path checks do not acquire `CancellationToken`'s
+    /// internal tree mutex on every message.
+    done_flag: AtomicBool,
     dropped: AtomicU64,
     gated: AtomicU64,
     deduped: AtomicU64,
     pauses: AtomicU64,
     state: AsyncMutex<SubState>,
-    paused_flag: std::sync::atomic::AtomicBool,
+    paused_flag: AtomicBool,
     /// Endpoints that are not paused and have a registered connection but no reader task
     /// (`Stats::diverged`); recomputed after every state change.
     diverged: AtomicUsize,
@@ -196,8 +345,14 @@ pub struct Subscriber {
 impl Subscriber {
     /// Creates the subscription connection (not yet connected; call `start`).
     pub fn new(o: SubscriberOptions) -> Result<Subscriber, Error> {
+        Self::new_with_runtime(o, RuntimeOptions::default())
+    }
+
+    /// Creates a subscriber with independently selected communication and callback runtimes.
+    /// See [`RuntimeOptions`] for ownership and the default Start-time binding.
+    pub fn new_with_runtime(o: SubscriberOptions, runtimes: RuntimeOptions) -> Result<Self, Error> {
         let url = o.options.url.clone();
-        Self::build(vec![url], o, false)
+        Self::build(vec![url], o, false, runtimes)
     }
 
     /// Creates one subscription connection per endpoint (M endpoints) sharing one worker pool and
@@ -205,16 +360,30 @@ impl Subscriber {
     /// configuring `dedup` filters before dispatch. `workers` is the total concurrency bound across
     /// endpoints. Multi-endpoint connection names are `<name>-e<endpoint index>`.
     pub fn new_mirrored(urls: Vec<String>, o: SubscriberOptions) -> Result<Subscriber, Error> {
-        validate_mirror_urls(&urls)?;
-        let mirrored = urls.len() > 1;
-        Self::build(urls, o, mirrored)
+        Self::new_mirrored_with_runtime(urls, o, RuntimeOptions::default())
     }
 
-    fn build(urls: Vec<String>, o: SubscriberOptions, mirrored: bool) -> Result<Subscriber, Error> {
+    /// Mirrored construction with the same runtime placement as [`Self::new_with_runtime`].
+    pub fn new_mirrored_with_runtime(
+        urls: Vec<String>,
+        o: SubscriberOptions,
+        runtimes: RuntimeOptions,
+    ) -> Result<Self, Error> {
+        validate_mirror_urls(&urls)?;
+        let mirrored = urls.len() > 1;
+        Self::build(urls, o, mirrored, runtimes)
+    }
+
+    fn build(
+        urls: Vec<String>,
+        o: SubscriberOptions,
+        mirrored: bool,
+        runtimes: RuntimeOptions,
+    ) -> Result<Subscriber, Error> {
         if o.dedup_key.is_some() && o.dedup.is_none() {
             return Err(Error::Config("DedupKey requires Dedup".into()));
         }
-        let (dispatch, workers, rx) = match o.workers {
+        let (dispatch, workers, pool) = match o.workers {
             Workers::Pool(n) => {
                 let workers = if n == 0 { DEFAULT_WORKERS } else { n };
                 let cap = if o.queue_size == 0 {
@@ -222,18 +391,20 @@ impl Subscriber {
                 } else {
                     o.queue_size
                 };
-                let (tx, rx) = mpsc::channel(cap);
-                (
-                    Dispatch::Pool { tx, cap },
-                    workers,
-                    Some(Arc::new(AsyncMutex::new(rx))),
-                )
+                let pool = PoolState::new(workers, cap);
+                (Dispatch::Pool(pool.clone()), workers, Some(pool))
             }
             Workers::Sync => (Dispatch::Sync, 0, None),
             Workers::PerMessage => (Dispatch::PerMessage, 0, None),
         };
 
         let base = o.options.name.clone();
+        let same_callback_runtime = AtomicBool::new(match (&runtimes.io, &runtimes.callbacks) {
+            (None, None) => true,
+            (Some(io_h), Some(cb_h)) => io_h.id() == cb_h.id(),
+            _ => false,
+        });
+        let io = Arc::new(TaskRuntime::new(runtimes.io));
         let mut links = Vec::with_capacity(urls.len());
         for (i, u) in urls.iter().enumerate() {
             let mut eo = o.options.clone();
@@ -241,20 +412,39 @@ impl Subscriber {
             if mirrored {
                 eo.name = mirror_endpoint_name(&base, "sub", &o.options.topic, i);
             }
-            links.push(Link::new(
+            links.push(Link::with_runtime(
                 eo.normalize("sub")?,
                 "sub",
                 o.pending_msg_limit,
                 0,
+                io.clone(),
             ));
         }
         let topic = links[0].o.topic.clone();
 
+        let endpoint_count = links.len();
+        let rejections = (0..endpoint_count)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let endpoints = (0..endpoint_count)
+            .map(|_| EndpointSubState::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let callback = match o.sync_handler {
+            Some(sync_fn) => Callback::Sync(sync_fn),
+            None => Callback::Async(o.handler),
+        };
+
         let inner = Arc::new(Inner {
+            io,
+            callbacks: TaskRuntime::new(runtimes.callbacks),
+            same_callback_runtime,
             links,
+            rejections,
             topic,
             queue_group: o.queue_group,
-            handler: o.handler,
+            callback,
             gate: o.gate,
             dedup: o.dedup,
             dedup_key: o.dedup_key,
@@ -263,23 +453,19 @@ impl Subscriber {
             worker_handles: std::sync::Mutex::new(Vec::new()),
             lifecycle: std::sync::Mutex::new(false),
             stop_done: CancellationToken::new(),
-            rx,
+            pool,
             done: CancellationToken::new(),
+            done_flag: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             gated: AtomicU64::new(0),
             deduped: AtomicU64::new(0),
             pauses: AtomicU64::new(0),
             state: AsyncMutex::new(SubState {
                 paused: false,
-                conns: HashMap::new(),
-                generations: HashMap::new(),
-                epochs: HashMap::new(),
-                rejection_retries: HashMap::new(),
-                rejections: HashMap::new(),
-                readers: HashMap::new(),
+                endpoints,
                 healing: false,
             }),
-            paused_flag: std::sync::atomic::AtomicBool::new(false),
+            paused_flag: AtomicBool::new(false),
             diverged: AtomicUsize::new(0),
             test_fail_subscribes: AtomicU64::new(0),
         });
@@ -300,7 +486,10 @@ impl Subscriber {
             let rejected: SubRejectedFn = Arc::new(move |generation, err| {
                 if let Some(inner) = weak.upgrade() {
                     if rejection_matches(&err, &inner.topic, &inner.queue_group) {
-                        tokio::spawn(inner.subscription_rejected(idx, generation));
+                        inner
+                            .io
+                            .handle()
+                            .spawn(inner.subscription_rejected(idx, generation));
                     }
                 }
             });
@@ -332,12 +521,24 @@ impl Subscriber {
                 return Err(Error::AlreadyStarted);
             }
             *started = true;
+            let caller = tokio::runtime::Handle::current();
+            inner.io.bind(&caller);
+            inner.callbacks.bind(&caller);
+            inner.same_callback_runtime.store(
+                inner.io.handle().id() == inner.callbacks.handle().id(),
+                Ordering::Release,
+            );
             // A healthy endpoint can deliver while another endpoint is still dialing.
-            if let Some(rx) = &inner.rx {
+            if let Some(pool) = &inner.pool {
                 let mut handles = inner.worker_handles.lock().unwrap();
-                for _ in 0..inner.workers {
-                    let (inner, rx) = (inner.clone(), rx.clone());
-                    handles.push(tokio::spawn(async move { inner.worker(rx).await }));
+                for id in 0..inner.workers {
+                    let (inner, pool) = (inner.clone(), pool.clone());
+                    handles.push(
+                        inner
+                            .callbacks
+                            .handle()
+                            .spawn(async move { inner.worker(pool, id).await }),
+                    );
                 }
             }
         }
@@ -345,7 +546,7 @@ impl Subscriber {
         let (send, receive) = tokio::sync::oneshot::channel();
         // Cancelling one Start waiter must not abandon endpoints beyond the
         // parallelism window or skip rollback after another endpoint fails.
-        tokio::spawn(async move {
+        inner.io.spawn(async move {
             let result = subscriber.start_links().await;
             let _ = send.send(result);
         });
@@ -396,10 +597,10 @@ impl Subscriber {
         let inner = &self.inner;
         {
             let _lifecycle = inner.lifecycle.lock().unwrap();
-            if !inner.done.is_cancelled() {
+            if !inner.done_flag.swap(true, Ordering::AcqRel) {
                 inner.done.cancel();
                 let inner = inner.clone();
-                tokio::spawn(async move {
+                inner.io.handle().spawn(async move {
                     inner.shutdown().await;
                     inner.stop_done.cancel();
                 });
@@ -459,19 +660,23 @@ impl Subscriber {
             out.running = l.is_running();
         }
         let mut all_connected = !inner.links.is_empty();
+        let mut connected_status = String::from("no-conn");
+        let mut disconnected_status = String::from("no-conn");
+        let mut have_disconnected_status = false;
         for l in &inner.links {
             let st = l.raw_stats();
             if st.connected {
                 if !out.connected {
                     out.connected = true;
-                    out.status = st.status.clone();
-                    out.server = st.server.clone();
-                    out.cluster = st.cluster.clone();
+                    connected_status = st.status;
+                    out.server = st.server;
+                    out.cluster = st.cluster;
                 }
             } else {
                 all_connected = false;
-                if out.status == "no-conn" {
-                    out.status = st.status.clone();
+                if !have_disconnected_status {
+                    have_disconnected_status = true;
+                    disconnected_status = st.status;
                 }
             }
             out.reconnects += st.reconnects;
@@ -483,6 +688,11 @@ impl Subscriber {
             out.slow_consumers += st.slow_consumers;
         }
         out.connected = out.connected && all_connected;
+        out.status = if out.connected {
+            connected_status
+        } else {
+            disconnected_status
+        };
         out
     }
 
@@ -508,23 +718,25 @@ impl Subscriber {
         st.paused = true;
         inner.paused_flag.store(true, Ordering::Release);
         inner.pauses.fetch_add(1, Ordering::Relaxed);
-        for epoch in st.epochs.values_mut() {
-            *epoch += 1;
+        let mut readers = Vec::with_capacity(st.endpoints.len());
+        for ep in st.endpoints.iter_mut() {
+            ep.epoch += 1;
+            if let Some(retry) = ep.rejection_retry.take() {
+                retry.cancel();
+            }
+            if let Some(reader) = ep.reader.take() {
+                reader.cancel.cancel();
+                readers.push(reader);
+            }
         }
-        for (_, retry) in st.rejection_retries.drain() {
-            retry.cancel();
-        }
-        let readers: Vec<Reader> = st.readers.drain().map(|(_, r)| r).collect();
         inner.recount(&st);
-        // Cancel every reader before the first await: dropping a Pause waiter
-        // must not leave later endpoints alive after their handles were removed.
-        for reader in &readers {
-            reader.cancel.cancel();
-        }
         drop(st);
-        for r in readers {
-            let _ = tokio::time::timeout(STOP_GRACE, r.join).await; // the reader task unsubscribes before it exits
-        }
+        // Wait for all endpoint readers in parallel so pause is bounded by
+        // STOP_GRACE overall rather than M x STOP_GRACE.
+        futures::future::join_all(readers.into_iter().map(|r| async move {
+            let _ = tokio::time::timeout(STOP_GRACE, r.join).await;
+        }))
+        .await;
         Ok(())
     }
 
@@ -543,7 +755,7 @@ impl Subscriber {
         let (send, receive) = tokio::sync::oneshot::channel();
         // Reconcile and healer registration are one operation. Cancelling the
         // caller must not leave paused=false with partially restored readers.
-        tokio::spawn(async move {
+        self.inner.io.spawn(async move {
             let result = subscriber.resume_inner().await;
             let _ = send.send(result);
         });
@@ -565,16 +777,16 @@ impl Subscriber {
         inner.paused_flag.store(false, Ordering::Release);
         let mut errs = Vec::new();
         for idx in 0..inner.links.len() {
-            if st.readers.contains_key(&idx) {
+            if st.endpoints[idx].reader.is_some() {
                 continue; // should not happen; defensive guard against a double subscription
             }
-            let Some(client) = st.conns.get(&idx).cloned() else {
+            let Some(client) = st.endpoints[idx].conn.clone() else {
                 continue;
             };
             match inner.subscribe_on(idx, &client).await {
                 Ok(r) => {
-                    *st.epochs.entry(idx).or_default() += 1;
-                    st.readers.insert(idx, r);
+                    st.endpoints[idx].epoch += 1;
+                    st.endpoints[idx].reader = Some(r);
                 }
                 Err(e) => errs.push(e),
             }
@@ -582,7 +794,7 @@ impl Subscriber {
         inner.recount(&st);
         if !errs.is_empty() && !st.healing {
             st.healing = true;
-            tokio::spawn(Inner::heal(Arc::downgrade(inner)));
+            inner.io.spawn(Inner::heal(Arc::downgrade(inner)));
         }
         if errs.is_empty() {
             Ok(())
@@ -610,15 +822,18 @@ impl Inner {
     async fn shutdown(&self) {
         let readers = {
             let mut st = self.state.lock().await;
-            for (_, retry) in st.rejection_retries.drain() {
-                retry.cancel();
+            let mut readers = Vec::with_capacity(st.endpoints.len());
+            for ep in st.endpoints.iter_mut() {
+                if let Some(retry) = ep.rejection_retry.take() {
+                    retry.cancel();
+                }
+                if let Some(reader) = ep.reader.take() {
+                    reader.cancel.cancel();
+                    readers.push(reader);
+                }
+                ep.conn = None;
+                ep.generation = None;
             }
-            let readers: Vec<Reader> = st.readers.drain().map(|(_, r)| r).collect();
-            for reader in &readers {
-                reader.cancel.cancel();
-            }
-            st.conns.clear();
-            st.generations.clear();
             self.recount(&st);
             readers
         };
@@ -646,15 +861,17 @@ impl Inner {
         if self.done.is_cancelled() {
             return Err(Error::Stopped);
         }
-        if let Some(retry) = st.rejection_retries.remove(&idx) {
+        self.rejections[idx].store(0, Ordering::Release);
+        let ep = &mut st.endpoints[idx];
+        if let Some(retry) = ep.rejection_retry.take() {
             retry.cancel();
         }
-        st.generations.insert(idx, generation);
-        *st.epochs.entry(idx).or_default() += 1;
-        st.conns.insert(idx, client.clone());
+        ep.generation = Some(generation);
+        ep.epoch += 1;
+        ep.conn = Some(client.clone());
         // The reader on the old connection dies with it: remove it first so pause does not wait on
         // a dead connection.
-        if let Some(old) = st.readers.remove(&idx) {
+        if let Some(old) = ep.reader.take() {
             old.cancel.cancel();
         }
         if st.paused {
@@ -663,13 +880,13 @@ impl Inner {
         }
         let res = self.subscribe_on(idx, &client).await;
         if let Ok(r) = res {
-            st.readers.insert(idx, r);
+            st.endpoints[idx].reader = Some(r);
             self.recount(&st);
             return Ok(());
         }
         // A connection whose subscribe failed is discarded and redialed by the link: keep it out of
         // conns so resume / reconcile do not retry on a dead connection.
-        st.conns.remove(&idx);
+        st.endpoints[idx].conn = None;
         self.recount(&st);
         res.map(|_| ())
     }
@@ -682,19 +899,19 @@ impl Inner {
         let mut st = self.state.lock().await;
         if self.done.is_cancelled()
             || st.paused
-            || st.generations.get(&idx) != Some(&generation)
+            || st.endpoints[idx].generation != Some(generation)
             || self.links[idx].generation() != generation
-            || st.rejection_retries.contains_key(&idx)
+            || st.endpoints[idx].rejection_retry.is_some()
         {
             return;
         }
-        let count = st.rejections.entry(idx).or_default();
-        *count = count.saturating_add(1);
-        let count = *count;
+        let count = self.rejections[idx]
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let wait = rejection_backoff(count);
-        let epoch = st.epochs[&idx];
+        let epoch = st.endpoints[idx].epoch;
         let cancel = CancellationToken::new();
-        st.rejection_retries.insert(idx, cancel.clone());
+        st.endpoints[idx].rejection_retry = Some(cancel.clone());
         self.recount(&st);
         let link = &self.links[idx];
         warn!(client = %link.o.name, topic = %self.topic, rejections = count,
@@ -711,8 +928,8 @@ impl Inner {
         if !self.done.is_cancelled()
             && !st.paused
             && !cancel.is_cancelled()
-            && st.generations.get(&idx) == Some(&generation)
-            && st.epochs.get(&idx) == Some(&epoch)
+            && st.endpoints[idx].generation == Some(generation)
+            && st.endpoints[idx].epoch == epoch
             && self.links[idx].generation() == generation
         {
             self.links[idx].request_rebuild_now();
@@ -724,10 +941,10 @@ impl Inner {
         let n = if st.paused {
             0 // pause cancels the readers directly; there is no failure path
         } else {
-            st.conns
-                .keys()
-                .filter(|idx| {
-                    !st.readers.contains_key(idx) || st.rejection_retries.contains_key(idx)
+            st.endpoints
+                .iter()
+                .filter(|ep| {
+                    ep.conn.is_some() && (ep.reader.is_none() || ep.rejection_retry.is_some())
                 })
                 .count()
         };
@@ -762,16 +979,16 @@ impl Inner {
             let mut failed = 0usize;
             let next_wait = (backoff * 2).min(REBUILD_BACKOFF_MAX);
             for idx in 0..inner.links.len() {
-                if st.readers.contains_key(&idx) {
+                if st.endpoints[idx].reader.is_some() {
                     continue;
                 }
-                let Some(client) = st.conns.get(&idx).cloned() else {
+                let Some(client) = st.endpoints[idx].conn.clone() else {
                     continue;
                 };
                 match inner.subscribe_on(idx, &client).await {
                     Ok(r) => {
-                        *st.epochs.entry(idx).or_default() += 1;
-                        st.readers.insert(idx, r);
+                        st.endpoints[idx].epoch += 1;
+                        st.endpoints[idx].reader = Some(r);
                         let link = &inner.links[idx];
                         info!(client = %link.o.name, topic = %link.o.topic, "[natslink] subscribe retried after failed resume");
                     }
@@ -824,20 +1041,29 @@ impl Inner {
         let sub = tokio::select! {
             biased;
             _ = self.done.cancelled() => return Err(Error::Stopped),
-            result = subscribe => result,
-        }
-        .map_err(|e| {
-            Error::Nats(format!(
-                "{} subscribe: {}",
-                link.o.name,
-                redact_error(&link.o.url, &e.to_string())
-            ))
-        })?;
-        let cancel = CancellationToken::new();
+            result = tokio::time::timeout(STOP_GRACE, subscribe) => match result {
+                Ok(res) => res.map_err(|e| {
+                    Error::Nats(format!(
+                        "{} subscribe: {}",
+                        link.o.name,
+                        link.redact_error(&e.to_string())
+                    ))
+                })?,
+                Err(_) => {
+                    return Err(Error::Nats(format!(
+                        "{} subscribe: timed out after {:?}",
+                        link.o.name, STOP_GRACE
+                    )));
+                }
+            },
+        };
+        let cancel = Arc::new(CancelFlag::default());
         let inner = Arc::clone(self);
         let c2 = cancel.clone();
         let generation = link.generation();
-        let join = tokio::spawn(async move { inner.reader(idx, generation, sub, c2).await });
+        let join = self
+            .io
+            .spawn(async move { inner.reader(idx, generation, sub, c2).await });
         Ok(Reader { cancel, join })
     }
 
@@ -849,13 +1075,19 @@ impl Inner {
         idx: usize,
         generation: u64,
         mut sub: async_nats::Subscriber,
-        cancel: CancellationToken,
+        cancel: Arc<CancelFlag>,
     ) {
         let mut saw_message = false;
+        let cancelled = cancel.cancelled();
+        tokio::pin!(cancelled);
         loop {
+            if cancel.is_cancelled() {
+                let _ = tokio::time::timeout(STOP_GRACE, sub.unsubscribe()).await;
+                return;
+            }
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
+                _ = &mut cancelled => {
                     // A disconnected, full async-nats command queue can stall
                     // UNSUB. Bound our reader's lifetime; upstream Drop may still
                     // enqueue its own best-effort unsubscribe in the background.
@@ -867,15 +1099,16 @@ impl Inner {
                         self.links[idx].record_receive(&msg);
                         if !saw_message {
                             saw_message = true;
-                            let mut st = self.state.lock().await;
-                            if st.generations.get(&idx) == Some(&generation) {
-                                st.rejections.remove(&idx);
+                            // Lock-free reset: data-plane delivery never waits behind the
+                            // control-plane `state` mutex.
+                            if self.links[idx].generation() == generation {
+                                self.rejections[idx].store(0, Ordering::Release);
                             }
                         }
                         self.dispatch(msg).await;
                     },
                     None => {
-                        if !cancel.is_cancelled() && !self.done.is_cancelled() && !self.paused_flag.load(Ordering::Acquire) {
+                        if !cancel.is_cancelled() && !self.done_flag.load(Ordering::Acquire) && !self.paused_flag.load(Ordering::Acquire) {
                             let link = &self.links[idx];
                             warn!(client = %link.o.name, topic = %link.o.topic, "[natslink] ⛔ subscription stream ended, rebuilding");
                             link.request_rebuild();
@@ -908,42 +1141,167 @@ impl Inner {
             }
         }
         match &self.dispatch {
-            Dispatch::Pool { tx, .. } => {
-                if tx.try_send(msg).is_err() {
+            Dispatch::Pool(pool) => {
+                if pool.tx.try_send(msg).is_err() {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
                 }
+                std::sync::atomic::fence(Ordering::SeqCst);
+                pool.try_wake_one();
             }
             Dispatch::PerMessage => {
-                if self.done.is_cancelled() {
+                if self.done_flag.load(Ordering::Acquire) {
                     return;
                 }
-                let fut = (self.handler)(msg);
-                tokio::spawn(fut);
+                if self.same_callback_runtime.load(Ordering::Relaxed) {
+                    match &self.callback {
+                        Callback::Async(handler) => {
+                            tokio::spawn((handler)(msg));
+                        }
+                        Callback::Sync(sync_fn) => {
+                            let sync_fn = sync_fn.clone();
+                            tokio::spawn(async move { (sync_fn)(msg) });
+                        }
+                    }
+                    return;
+                }
+                let callbacks = self.callbacks.handle();
+                match &self.callback {
+                    Callback::Async(handler) => {
+                        if callbacks.id() == tokio::runtime::Handle::current().id() {
+                            // Retain the existing same-runtime factory/panic semantics.
+                            callbacks.spawn((handler)(msg));
+                        } else {
+                            // The factory may perform synchronous work before returning
+                            // its future. Move both onto the callback runtime.
+                            let handler = handler.clone();
+                            callbacks.spawn(async move { (handler)(msg).await });
+                        }
+                    }
+                    Callback::Sync(sync_fn) => {
+                        let sync_fn = sync_fn.clone();
+                        callbacks.spawn(async move { (sync_fn)(msg) });
+                    }
+                }
             }
             Dispatch::Sync => {
-                if self.done.is_cancelled() {
+                if self.done_flag.load(Ordering::Acquire) {
                     return;
                 }
-                (self.handler)(msg).await;
+                if self.same_callback_runtime.load(Ordering::Relaxed) {
+                    match &self.callback {
+                        Callback::Sync(sync_fn) => (sync_fn)(msg),
+                        Callback::Async(handler) => (handler)(msg).await,
+                    }
+                    return;
+                }
+                let callbacks = self.callbacks.handle();
+                if callbacks.id() == tokio::runtime::Handle::current().id() {
+                    match &self.callback {
+                        Callback::Sync(sync_fn) => (sync_fn)(msg),
+                        Callback::Async(handler) => (handler)(msg).await,
+                    }
+                } else {
+                    let callback = self.callback.clone();
+                    // Dropping an aborted reader must cancel its synchronous
+                    // callback, rather than detach the spawned task.
+                    let task = AbortOnDropHandle::new(callbacks.spawn(async move {
+                        match &callback {
+                            Callback::Sync(sync_fn) => (sync_fn)(msg),
+                            Callback::Async(handler) => (handler)(msg).await,
+                        }
+                    }));
+                    if let Err(error) = task.await {
+                        if error.is_panic() {
+                            std::panic::resume_unwind(error.into_panic());
+                        }
+                        // Runtime shutdown violates RuntimeOptions' lifetime
+                        // contract. Do not continue delivery after losing the
+                        // synchronous callback.
+                        panic!("natslink callback runtime stopped during synchronous delivery");
+                    }
+                }
             }
         }
     }
 
-    async fn worker(self: Arc<Self>, rx: Arc<AsyncMutex<mpsc::Receiver<Message>>>) {
+    async fn worker(self: Arc<Self>, pool: Arc<PoolState>, id: usize) {
+        let mut slept = true;
+        let mut was_woken = false;
         loop {
-            if self.done.is_cancelled() {
-                return;
+            if !slept {
+                // try_recv does not consume Tokio's cooperative task budget.
+                // Keep a full queue with ready callbacks from monopolizing a worker.
+                tokio::task::consume_budget().await;
             }
-            let msg = {
-                let mut guard = rx.lock().await;
+            slept = false;
+            let (msg, has_more) = loop {
+                if was_woken {
+                    was_woken = false;
+                    pool.waking.store(false, Ordering::Release);
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+                if self.done_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                // Fast path: dequeue without touching idle stack or Notify.
+                {
+                    let mut rx = pool.rx.lock().unwrap();
+                    match rx.try_recv() {
+                        Ok(message) => {
+                            let more = !rx.is_empty();
+                            break (message, more);
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => return,
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                    }
+                }
+                let notified = pool.notify[id].notified();
+                tokio::pin!(notified);
+                {
+                    // Slow path: lock order is always `rx` -> `idle`.
+                    let mut rx = pool.rx.lock().unwrap();
+                    if self.done_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut idle = pool.idle.lock().unwrap();
+                    if !idle.parked[id] {
+                        idle.parked[id] = true;
+                        idle.stack.push(id);
+                        pool.idle_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    match rx.try_recv() {
+                        Ok(message) => {
+                            if idle.parked[id] {
+                                idle.parked[id] = false;
+                                let pos = idle.stack.iter().rposition(|&x| x == id).unwrap();
+                                idle.stack.swap_remove(pos);
+                                pool.idle_count.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            let more = !rx.is_empty();
+                            break (message, more);
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => return,
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                    }
+                }
+                slept = true;
                 tokio::select! {
                     _ = self.done.cancelled() => return,
-                    m = guard.recv() => m,
+                    _ = notified => {
+                        was_woken = true;
+                    }
                 }
             };
-            match msg {
-                Some(m) => (self.handler)(m).await,
-                None => return,
+            if has_more {
+                pool.try_wake_one();
+            }
+            // Both locks and notification registration are released
+            // before invoking user code or polling its future.
+            match &self.callback {
+                Callback::Sync(sync_fn) => (sync_fn)(msg),
+                Callback::Async(handler) => (handler)(msg).await,
             }
         }
     }
@@ -955,15 +1313,16 @@ impl Inner {
         st.paused = self.paused_flag.load(Ordering::Acquire);
         st.pauses = self.pauses.load(Ordering::Relaxed);
         st.diverged = self.diverged.load(Ordering::Acquire);
-        if let Dispatch::Pool { tx, cap } = &self.dispatch {
-            st.queue_cap = *cap;
-            st.queue_len = cap.saturating_sub(tx.capacity());
+        if let Dispatch::Pool(pool) = &self.dispatch {
+            st.queue_cap = pool.cap;
+            st.queue_len = pool.cap.saturating_sub(pool.tx.capacity());
         }
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.done_flag.store(true, Ordering::Release);
         self.done.cancel();
         info!(topic = %self.topic, "[natslink] subscriber dropped");
     }
@@ -1055,6 +1414,12 @@ fn unquote_go(input: &str) -> Option<(String, &str)> {
     }
     None
 }
+
+#[cfg(test)]
+mod runtime_tests;
+
+#[cfg(test)]
+mod pool_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1155,13 +1520,13 @@ mod tests {
             assert!(matches!(Subscriber::new(o.clone()), Err(Error::Config(_))));
             o.dedup = Some(Arc::new(DedupSet::new(4, Duration::ZERO)));
             let sub = Subscriber::new(o).unwrap();
-            if let Some(rx) = &sub.inner.rx {
-                let (inner, rx) = (sub.inner.clone(), rx.clone());
+            if let Some(pool) = &sub.inner.pool {
+                let (inner, pool) = (sub.inner.clone(), pool.clone());
                 sub.inner
                     .worker_handles
                     .lock()
                     .unwrap()
-                    .push(tokio::spawn(async move { inner.worker(rx).await }));
+                    .push(tokio::spawn(async move { inner.worker(pool, 0).await }));
             }
             for data in [b"".as_slice(), b"different", b"skip", b"skip"] {
                 sub.inner.dispatch(message("a", data)).await;
@@ -1271,15 +1636,20 @@ mod tests {
         let sub = Subscriber::new(options("a", Arc::new(AtomicU64::new(0)))).unwrap();
         {
             let mut st = sub.inner.state.lock().await;
-            st.generations.insert(0, 0);
-            st.epochs.insert(0, 1);
+            st.endpoints[0].generation = Some(0);
+            st.endpoints[0].epoch = 1;
         }
         sub.inner.clone().subscription_rejected(0, 10).await;
-        assert!(sub.inner.state.lock().await.rejection_retries.is_empty());
+        assert!(sub.inner.state.lock().await.endpoints[0]
+            .rejection_retry
+            .is_none());
         let pending = tokio::spawn(sub.inner.clone().subscription_rejected(0, 0));
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if !sub.inner.state.lock().await.rejection_retries.is_empty() {
+                if sub.inner.state.lock().await.endpoints[0]
+                    .rejection_retry
+                    .is_some()
+                {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1288,13 +1658,15 @@ mod tests {
         .await
         .unwrap();
         sub.inner.clone().subscription_rejected(0, 0).await;
-        assert_eq!(sub.inner.state.lock().await.rejections[&0], 1);
+        assert_eq!(sub.inner.rejections[0].load(Ordering::Acquire), 1);
         sub.pause().await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), pending)
             .await
             .unwrap()
             .unwrap();
-        assert!(sub.inner.state.lock().await.rejection_retries.is_empty());
+        assert!(sub.inner.state.lock().await.endpoints[0]
+            .rejection_retry
+            .is_none());
         sub.stop().await;
     }
     #[tokio::test]
@@ -1348,24 +1720,23 @@ mod tests {
     }
     #[tokio::test]
     async fn cancelled_pause_cancels_every_removed_reader() {
-        let sub = Subscriber::new(options("a", Arc::new(AtomicU64::new(0)))).unwrap();
+        let urls = (1..=3).map(|p| format!("nats://127.0.0.1:{p}")).collect();
+        let sub =
+            Subscriber::new_mirrored(urls, options("a", Arc::new(AtomicU64::new(0)))).unwrap();
         let mut tokens = Vec::new();
         {
             let mut st = sub.inner.state.lock().await;
             for index in 0..3 {
-                let cancel = CancellationToken::new();
+                let cancel = Arc::new(CancelFlag::default());
                 tokens.push(cancel.clone());
                 let wait = cancel.clone();
-                st.readers.insert(
-                    index,
-                    Reader {
-                        cancel,
-                        join: tokio::spawn(async move {
-                            wait.cancelled().await;
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }),
-                    },
-                );
+                st.endpoints[index].reader = Some(Reader {
+                    cancel,
+                    join: tokio::spawn(async move {
+                        wait.cancelled().await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }),
+                });
             }
         }
         let pause = tokio::spawn({
@@ -1376,8 +1747,15 @@ mod tests {
             tokio::task::yield_now().await;
         }
         pause.abort();
-        assert!(tokens.iter().all(CancellationToken::is_cancelled));
-        assert!(sub.inner.state.lock().await.readers.is_empty());
+        assert!(tokens.iter().all(|t| t.is_cancelled()));
+        assert!(sub
+            .inner
+            .state
+            .lock()
+            .await
+            .endpoints
+            .iter()
+            .all(|ep| ep.reader.is_none()));
         sub.stop().await;
     }
 
@@ -1402,6 +1780,93 @@ mod tests {
         })
         .await
         .unwrap();
+        sub.stop().await;
+    }
+
+    #[test]
+    fn sync_handler_executes_in_all_modes_and_cross_runtime() {
+        let io = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let cb_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let expected_id = cb_rt.handle().id();
+
+        for mode in [Workers::Sync, Workers::Pool(2), Workers::PerMessage] {
+            let count = Arc::new(AtomicU64::new(0));
+            let c2 = Arc::clone(&count);
+            let mut opts = SubscriberOptions::new_sync(
+                Options {
+                    url: "nats://127.0.0.1:1".into(),
+                    topic: "sync.cb".into(),
+                    ..Options::default()
+                },
+                handler_sync(move |msg| {
+                    assert_eq!(tokio::runtime::Handle::current().id(), expected_id);
+                    c2.fetch_add(msg.payload.len() as u64, Ordering::Relaxed);
+                }),
+            );
+            opts.workers = mode;
+            let sub = Subscriber::new_with_runtime(
+                opts,
+                RuntimeOptions {
+                    io: Some(io.handle().clone()),
+                    callbacks: Some(cb_rt.handle().clone()),
+                },
+            )
+            .unwrap();
+            if let Some(pool) = &sub.inner.pool {
+                for id in 0..sub.inner.workers {
+                    let (inner, pool) = (sub.inner.clone(), pool.clone());
+                    let join = cb_rt.spawn(async move { inner.worker(pool, id).await });
+                    sub.inner.worker_handles.lock().unwrap().push(join);
+                }
+            }
+            cb_rt.block_on(async {
+                for _ in 0..4 {
+                    let inner = sub.inner.clone();
+                    io.spawn(async move { inner.dispatch(message("sync.cb", b"ab")).await })
+                        .await
+                        .unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while count.load(Ordering::Relaxed) != 8 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                sub.stop().await;
+            });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_waits_for_stalled_readers_in_parallel() {
+        let urls = (1..=3).map(|p| format!("nats://127.0.0.1:{p}")).collect();
+        let sub =
+            Subscriber::new_mirrored(urls, options("a", Arc::new(AtomicU64::new(0)))).unwrap();
+        {
+            let mut st = sub.inner.state.lock().await;
+            for index in 0..3 {
+                st.endpoints[index].reader = Some(Reader {
+                    cancel: Arc::new(CancelFlag::default()),
+                    join: tokio::spawn(std::future::pending::<()>()),
+                });
+            }
+        }
+        let started = tokio::time::Instant::now();
+        sub.pause().await.unwrap();
+        assert_eq!(
+            started.elapsed(),
+            STOP_GRACE,
+            "parallel reader wait must take 1x STOP_GRACE, not 3x"
+        );
         sub.stop().await;
     }
 

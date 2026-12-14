@@ -13,7 +13,9 @@
   `tests/redaction.rs`.
 - This crate is the Rust port of the Go module `github.com/Jolly23/natslink`.
   A behaviour change lands in both implementations, each written the way its
-  runtime does it best; a feature that exists in only one of them is a bug.
+  runtime does it best. Implementation-specific differences are allowed only
+  when rooted in the underlying runtimes or client libraries and documented
+  with their rationale in README's "Differences from the Go module" table.
   Keep `GO_REFERENCE_VERSION` and `Cargo.toml` `package.metadata.go-reference`
   pointing at the Go release the crate matches.
 - No business logic and no dependencies beyond `async-nats`, `tokio`,

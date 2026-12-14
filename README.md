@@ -83,17 +83,17 @@ the `[natslink] starting` log line.
 ## Five-minute start
 
 ```rust
-use natslink::{handler, must_probe, Options, Publisher, PublisherOptions, ReportInterval,
-               Subscriber, SubscriberOptions, Workers};
+use natslink::{handler, handler_sync, must_probe, Options, Publisher, PublisherOptions,
+               ReportInterval, Subscriber, SubscriberOptions, Workers};
 
 let url = "nats://TOKEN@127.0.0.1:4222".to_string();
 must_probe(&url).await;                       // environment errors panic within 5 s, credentials redacted
 
 let sub = Subscriber::new(SubscriberOptions {
     workers: Workers::Pool(8),                // or Workers::Sync / Workers::PerMessage
-    ..SubscriberOptions::new(
+    ..SubscriberOptions::new_sync(            // or SubscriberOptions::new(..., handler(|msg| async move { ... }))
         Options { url: url.clone(), topic: "events.block".into(), name: "edge-sub-block".into(), ..Default::default() },
-        handler(|msg| async move { /* msg.payload is Bytes and may be kept after the callback returns */ }),
+        handler_sync(|msg| { /* zero-alloc synchronous callback; msg.payload is Bytes */ }),
     )
 })?;
 sub.must_start().await;                       // started != connected: an unreachable server is retried in the background
@@ -120,9 +120,9 @@ line per minute), `Off` (the host aggregates `stats()` itself) or `Every(d)`.
 never fail on an unreachable server or a bad token: `async-nats` keeps
 retrying in the background forever, which is what you want at runtime but
 means `must_start` cannot catch environment mistakes. One probe per URL, then
-start as many connections as you like. `must_probe_each` probes several URLs
-in sequence; a mirrored deployment with M endpoints is M promises, so every
-endpoint is probed.
+start as many connections as you like. `probe_each` / `must_probe_each` probe
+several URLs in sequence; a mirrored deployment with M endpoints is M promises,
+so every endpoint is probed.
 
 **At runtime there are two layers, both retrying forever:**
 
@@ -145,7 +145,7 @@ never silent.
 | `workers` | Behaviour | Use when |
 | --- | --- | --- |
 | `Pool(0)` (= 8) / `Pool(n)` | n tokio tasks behind a bounded queue (`queue_size`, default 4096); a full queue drops the new message and counts `dropped` | the default: bounded concurrency, visible overload |
-| `Sync` | the callback is awaited on the delivery task | lowest latency; the callback must be very light or `slow_consumers` rises |
+| `Sync` | the delivery task waits for the callback, inline unless a distinct callback runtime is selected | very light handlers; a slow callback raises `slow_consumers` |
 | `PerMessage` | `tokio::spawn` per message | mostly light messages with a few heavy ones that must not be dropped; **no back-pressure signal** |
 
 Delivery order is Gate → Dedup → dispatch; a mirrored subscriber runs it once
@@ -159,10 +159,13 @@ per endpoint copy.
   `window` 0 = evict by capacity only; a hit does not refresh). Byte-identical
   payloads already in the set are dropped and counted `deduped`. One set can
   be shared by several subscribers, so identical payloads on different
-  subjects collapse too. `dedup_key` supplies a precomputed key; returning
-  `None` bypasses the set. Empty payloads are never recorded. The hash is not
-  cryptographic and collisions are possible: this is a transport-level filter,
-  never a substitute for content-level deduplication in the host.
+  subjects collapse too. `dedup_key` supplies a precomputed key (which bypasses
+  `rapidhash` and should already be a well-distributed 64-bit hash, as the
+  internal table uses a fast non-cryptographic mixer rather than SipHash);
+  returning `None` bypasses the set. Empty payloads are never recorded. The
+  hash is not cryptographic and collisions are possible: this is a
+  transport-level filter, never a substitute for content-level deduplication in
+  the host.
 - **`pending_msg_limit`** - per-subscription client receive buffer
   (0 = 65536); `async-nats` has no byte limit.
 - **`pause().await` / `resume().await`** - withdraw and restore the SUB while
@@ -182,6 +185,58 @@ healer) hold the shared state lock across the `subscribe` enqueue into the
 client's command queue; while a server is offline one endpoint can delay the
 others' control-plane calls. `stop` cancels that wait. Data-plane delivery is
 never behind that lock.
+
+## Optional runtime placement
+
+The ordinary constructors keep communication and callbacks on the runtime that
+first calls `start()`. To isolate communication tasks, use `RuntimeOptions` with
+`new_with_runtime` or `new_mirrored_with_runtime`; the existing options structs
+and constructor signatures remain unchanged. Both handles default independently
+to the Start caller, so selecting only `io` leaves handlers on the business runtime:
+
+```rust,ignore
+// Create and retain io_runtime outside the async context. This code runs on
+// the business runtime; options is an existing SubscriberOptions value.
+let sub = Subscriber::new_with_runtime(
+    options,
+    natslink::RuntimeOptions {
+        io: Some(io_runtime.handle().clone()),
+        callbacks: None,
+    },
+)?;
+sub.start().await?;
+// ...
+sub.stop().await;
+```
+
+`Publisher::new_with_runtime(options, runtimes)` and
+`PublisherPool::new_with_runtime(n, options, runtimes)` select the same
+communication placement. Their mirrored forms take the usual URL list first
+and `runtimes` last. Publishers ignore `callbacks`.
+
+The communication runtime runs initial connection setup, async-nats tasks,
+reconnects, rebuilds, readers, mirror senders and owned shutdown. Pause/resume
+and recovery do not migrate these tasks to a later caller's runtime. Gate,
+DedupKey and the connection-options tweak also execute there and must be cheap.
+Handler invocation, including synchronous work before it returns a future,
+and future polling run on the callback runtime in all three worker modes.
+Synchronous `publish` still executes on its caller; `probe` is an independent
+operation on its caller's runtime.
+
+Sync retains per-endpoint ordering by awaiting each callback. A distinct callback
+runtime adds a task handoff per message. Aborting that reader cancels its Sync
+callback task, and callback panics propagate to the reader. PerMessage callbacks
+are detached tasks; when runtimes differ, their factory also runs in that task,
+so a factory panic is isolated there rather than propagating to the reader.
+Pool Stop waits for in-flight handlers without a separate callback timeout;
+Sync/PerMessage handlers retain their existing non-waited shutdown boundary.
+
+Call `start()` from an entered Tokio runtime even with explicit handles. The
+caller owns all runtimes: enable I/O and timers, actively drive current-thread
+runtimes, and keep them running through Stop and any remaining Sync/PerMessage
+handlers. A handle does not keep its runtime alive. The library creates no runtime,
+sets no thread affinity and does not promise lower latency from isolation; measure
+the complete workload before selecting it.
 
 ## Publishing
 
@@ -282,12 +337,14 @@ across rebuilds. Traffic counters are measured by natslink, with these boundarie
   available from that handle.
 
 A mirrored subscriber reports `connected` only when every
-endpoint is connected, sums the counters and counts `dropped / gated /
-deduped` per copy; `endpoint_stats()` splits them per endpoint. For a mirrored
-pool, `queue_dropped` is reported per endpoint queue: aggregate it once per
-endpoint, not once per member. `diverged` counts endpoints whose subscription
-does not match the pause state yet (a failed `resume`, a pending rejected-SUB
-recovery); it is 0 while paused.
+endpoint is connected (with `status` reflecting the first disconnected endpoint
+when degraded, rather than `"CONNECTED"`), sums the counters and counts
+`dropped / gated / deduped` per copy; `endpoint_stats()` splits them per
+endpoint. For a mirrored pool, `queue_dropped` is reported per endpoint queue on
+each member, and `pool.queue_dropped()` aggregates it once per endpoint rather
+than once per member. `diverged` counts endpoints whose subscription does not
+match the pause state yet (a failed `resume`, a pending rejected-SUB recovery);
+it is 0 while paused.
 
 ## Logging
 
@@ -302,7 +359,9 @@ can carry a URL goes through `redact::redact_error`.
 
 | Topic | Go (`nats.go`) | Rust (`async-nats` 0.50) |
 | --- | --- | --- |
-| Runtime | goroutines, synchronous API | tokio; lifecycle is `async fn`, `publish` is synchronous and non-blocking; the handler is `Fn(Message) -> BoxFuture` (wrap a closure with `natslink::handler`) |
+| Runtime | goroutines, synchronous API | tokio; lifecycle is `async fn`, `publish` is synchronous and non-blocking |
+| `RuntimeOptions` (`*_with_runtime`) | no counterpart; `nats.go` goroutines share the single Go runtime scheduler | optional caller-owned Tokio `Handle`s separate `async-nats` communication tasks from subscription callbacks; Tokio permits multiple isolated runtimes per process. Message admission, ordering and supervision constants are unchanged |
+| `handler_sync` / `SyncHandler` (`SubscriberOptions::new_sync`) | no counterpart; Go `Handler` (`func(*nats.Msg)`) is already a plain synchronous call with no per-message future allocation | optional zero-allocation synchronous callback path avoiding the per-message `BoxFuture` heap boxing required by async `Handler` when a callback performs no `.await` |
 | Receive buffer | `PendingMsgLimit` / `PendingBytesLimit` | `pending_msg_limit` only; no byte limit in `async-nats` |
 | Credentials in the URL | parsed by `nats.go` | `async-nats` does not parse userinfo; the crate splits token / `user:pass` out of the URL and hands them to `ConnectOptions`. Errors are redacted, including short and escaped credentials; `tests/redaction.rs` pins that. |
 | Comma-separated URL | per-server credentials | one global credential set; entries with differing userinfo are rejected as `Error::Config` |

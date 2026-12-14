@@ -858,3 +858,35 @@ async fn mirror_stop_drains_accepted_messages_and_second_start_is_harmless() {
     a.publ.stop().await;
     b.publ.stop().await;
 }
+
+#[tokio::test]
+async fn mirrored_subscriber_degraded_status_never_reports_connected() {
+    let Some(live) = url() else { return };
+    let _quiet = DISRUPTION.read().await;
+    let offline = "nats://127.0.0.1:1".to_string();
+    let topic = unique("degraded_status");
+    for urls in [
+        vec![live.clone(), offline.clone()],
+        vec![offline, live.clone()],
+    ] {
+        let so = SubscriberOptions::new(opts(&live, &topic), handler(|_| async {}));
+        let sub = Subscriber::new_mirrored(urls.clone(), so).unwrap();
+        sub.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let eps = sub.endpoint_stats();
+                if eps[0].connected != eps[1].connected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let merged = sub.stats();
+        assert!(!merged.connected, "urls={urls:?}: {merged:?}");
+        assert_ne!(merged.status, "CONNECTED", "urls={urls:?}: {merged:?}");
+        assert!(!merged.server.is_empty(), "urls={urls:?}: {merged:?}");
+        sub.stop().await;
+    }
+}

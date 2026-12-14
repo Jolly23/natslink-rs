@@ -1,7 +1,7 @@
 //! # natslink (Rust)
 //!
 //! Wraps "**one NATS connection bound to one topic**" into a self-supervising unit that works
-//! out of the box. Tracks the public Go module `github.com/Jolly23/natslink` v1.8.4; client-level
+//! out of the box. Tracks the public Go module `github.com/Jolly23/natslink` v1.9.0; client-level
 //! differences are listed in the README.
 //!
 //! - [`probe`] / [`must_probe`]: fail-fast startup probe. Environment errors (address / network /
@@ -15,6 +15,8 @@
 //! - [`Publisher`]: one connection publishing to one topic; publish failures are returned as errors
 //!   for the caller to decide.
 //! - [`PublisherPool`]: N publishers in round-robin with health-first failover.
+//! - [`RuntimeOptions`]: optional, caller-owned Tokio runtimes for communication tasks and
+//!   subscription handlers, selected through the additive `*_with_runtime` constructors.
 //! - Mirrored constructors [`PublisherPool::new_mirrored`] / [`Subscriber::new_mirrored`]: the same
 //!   topic mirrored across M mutually independent NATS endpoints (independent send queues; on the
 //!   subscribe side a [`DedupSet`] can filter byte-identical copies).
@@ -60,12 +62,17 @@ mod link;
 mod mirror;
 mod publisher;
 pub mod redact;
+mod runtime;
 mod subscriber;
 
 pub use dedup::DedupSet;
 pub use publisher::{Publisher, PublisherOptions, PublisherPool};
 pub use redact::{redact_error, redact_url};
-pub use subscriber::{handler, DedupKey, Gate, Handler, Subscriber, SubscriberOptions, Workers};
+pub use runtime::RuntimeOptions;
+pub use subscriber::{
+    handler, handler_sync, DedupKey, Gate, Handler, Subscriber, SubscriberOptions, SyncHandler,
+    Workers,
+};
 
 /// Downstream crates that need the concrete client types (`Client` / `Subscriber` /
 /// `ConnectOptions`) take them from here instead of depending on `async-nats` directly, so the
@@ -78,7 +85,7 @@ pub use bytes::Bytes;
 /// to identify the Rust build.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Published Go release used as the reference for the shared minor-version contract.
-pub const GO_REFERENCE_VERSION: &str = "v1.8.4";
+pub const GO_REFERENCE_VERSION: &str = "v1.9.0";
 
 // —— Connection supervision parameters: fixed values tuned in production; callers need not (and cannot) configure them ——
 pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -420,6 +427,9 @@ pub struct Stats {
 /// The URL in the returned error is redacted and safe to print.
 pub async fn probe(nats_url: &str) -> Result<(), Error> {
     let (servers, auth) = split_auth(nats_url)?;
+    let per_server_budget = DIAL_TIMEOUT
+        .saturating_mul(servers.len().max(1) as u32)
+        .saturating_add(Duration::from_secs(1));
     let co = apply_auth(
         ConnectOptions::new()
             .name("natslink-probe")
@@ -427,13 +437,13 @@ pub async fn probe(nats_url: &str) -> Result<(), Error> {
             .retain_servers_order(),
         &auth,
     );
-    let client = tokio::time::timeout(DIAL_TIMEOUT, co.connect(servers))
+    let client = tokio::time::timeout(per_server_budget, co.connect(servers))
         .await
         .map_err(|_| {
             Error::Nats(format!(
                 "probe {} failed (check url / network / token): connect timed out after {:?}",
                 redact_url(nats_url),
-                DIAL_TIMEOUT
+                per_server_budget
             ))
         })?
         .map_err(|e| {
@@ -443,13 +453,23 @@ pub async fn probe(nats_url: &str) -> Result<(), Error> {
                 redact_error(nats_url, &e.to_string())
             ))
         })?;
-    // The handshake is complete when connect() returns (retry_on_initial_connect is off); one more
-    // flush confirms authentication passed.
-    if let Err(e) = tokio::time::timeout(DIAL_TIMEOUT, client.flush()).await {
-        return Err(Error::Nats(format!(
-            "probe {} failed: flush timed out: {e}",
-            redact_url(nats_url)
-        )));
+    // The handshake is complete when connect() returns (retry_on_initial_connect is off); flush
+    // the socket buffer and verify no immediate disconnect error occurred.
+    match tokio::time::timeout(DIAL_TIMEOUT, client.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(Error::Nats(format!(
+                "probe {} failed (check url / network / token): {}",
+                redact_url(nats_url),
+                redact_error(nats_url, &e.to_string())
+            )));
+        }
+        Err(e) => {
+            return Err(Error::Nats(format!(
+                "probe {} failed: flush timed out: {e}",
+                redact_url(nats_url)
+            )));
+        }
     }
     drop(client);
     Ok(())
@@ -462,6 +482,19 @@ pub async fn must_probe(nats_url: &str) {
     }
 }
 
+/// Runs [`probe`] once per URL in order and returns the first error; the non-panicking
+/// multi-endpoint startup check paired with [`must_probe_each`].
+pub async fn probe_each<I, S>(urls: I) -> Result<(), Error>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for u in urls {
+        probe(u.as_ref()).await?;
+    }
+    Ok(())
+}
+
 /// Runs [`must_probe`] once per URL; the standard fail-fast startup step for mirrored
 /// (multi-endpoint) constructors.
 pub async fn must_probe_each<I, S>(urls: I)
@@ -469,8 +502,8 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    for u in urls {
-        must_probe(u.as_ref()).await;
+    if let Err(e) = probe_each(urls).await {
+        panic!("{e}");
     }
 }
 

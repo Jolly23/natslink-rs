@@ -10,22 +10,23 @@
 //!   stream ending unexpectedly): triggers a rebuild, which redials the whole connection
 //!   (re-subscribing on subscriber links) and swaps it in atomically.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_nats::connection::State;
 use async_nats::{Client, ClientError, ConnectOptions, Event, ServerError};
 use futures::future::BoxFuture;
+use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{error, info, warn};
 
-use crate::redact::redact_error;
+use crate::redact::Redactor;
 use crate::{
     apply_auth, pretty_size, split_auth, Error, Options, Stats, DEFAULT_PUBLISH_QUEUE,
-    DIAL_TIMEOUT, FLUSH_ON_STOP, PING_INTERVAL, REBUILD_BACKOFF, REBUILD_BACKOFF_MAX,
-    RECONNECT_WAIT, RECONNECT_WAIT_MAX, STOP_GRACE, SUBSCRIPTION_CAPACITY, VERSION,
+    DIAL_TIMEOUT, FLUSH_ON_STOP, GO_REFERENCE_VERSION, PING_INTERVAL, REBUILD_BACKOFF,
+    REBUILD_BACKOFF_MAX, RECONNECT_WAIT, RECONNECT_WAIT_MAX, STOP_GRACE, SUBSCRIPTION_CAPACITY,
+    VERSION,
 };
 
 /// Called after every successful dial and before the connection is installed (subscriber
@@ -49,12 +50,16 @@ struct RebuildState {
 pub(crate) struct Link {
     pub(crate) o: Options,
     pub(crate) role: &'static str,
+    pub(crate) io: Arc<crate::runtime::TaskRuntime>,
+    redactor: Arc<Redactor>,
 
     client: RwLock<Option<Arc<Client>>>,
     /// Incremented on every dial; event callbacks carry their own generation, so late
     /// events from a replaced connection never trigger a rebuild.
     generation: AtomicU64,
-    connects_by_gen: Mutex<HashMap<u64, u64>>,
+    connects_in_gen: AtomicU64,
+    state_notify: Notify,
+    last_error: Mutex<Option<String>>,
 
     /// Per-subscription receive buffer limit (async-nats `subscription_capacity`; a link has
     /// exactly one subscription, so this is the equivalent of Go's `PendingMsgLimit`).
@@ -89,20 +94,40 @@ pub(crate) struct Link {
     out_bytes: AtomicU64,
 
     setup: Mutex<Option<SetupFn>>,
-    sub_rejected: Mutex<Option<SubRejectedFn>>,
-    stats_hook: Mutex<Option<StatsHook>>,
+    sub_rejected: OnceLock<SubRejectedFn>,
+    stats_hook: OnceLock<StatsHook>,
 }
 
 impl Link {
+    #[cfg(test)]
     pub(crate) fn new(
         o: Options,
         role: &'static str,
         subscription_capacity: usize,
         client_capacity: usize,
     ) -> Arc<Link> {
+        Self::with_runtime(
+            o,
+            role,
+            subscription_capacity,
+            client_capacity,
+            Arc::new(crate::runtime::TaskRuntime::new(None)),
+        )
+    }
+
+    pub(crate) fn with_runtime(
+        o: Options,
+        role: &'static str,
+        subscription_capacity: usize,
+        client_capacity: usize,
+        io: Arc<crate::runtime::TaskRuntime>,
+    ) -> Arc<Link> {
+        let redactor = Redactor::for_url(&o.url);
         Arc::new(Link {
             o,
             role,
+            io,
+            redactor,
             subscription_capacity: if subscription_capacity == 0 {
                 SUBSCRIPTION_CAPACITY
             } else {
@@ -115,7 +140,9 @@ impl Link {
             },
             client: RwLock::new(None),
             generation: AtomicU64::new(0),
-            connects_by_gen: Mutex::new(HashMap::new()),
+            connects_in_gen: AtomicU64::new(0),
+            state_notify: Notify::new(),
+            last_error: Mutex::new(None),
             running: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             rebuild_state: Mutex::new(RebuildState::default()),
@@ -135,8 +162,8 @@ impl Link {
             in_bytes: AtomicU64::new(0),
             out_bytes: AtomicU64::new(0),
             setup: Mutex::new(None),
-            sub_rejected: Mutex::new(None),
-            stats_hook: Mutex::new(None),
+            sub_rejected: OnceLock::new(),
+            stats_hook: OnceLock::new(),
         })
     }
 
@@ -145,7 +172,7 @@ impl Link {
     }
 
     pub(crate) fn set_sub_rejected(&self, f: SubRejectedFn) {
-        *self.sub_rejected.lock().unwrap() = Some(f);
+        let _ = self.sub_rejected.set(f);
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -153,7 +180,11 @@ impl Link {
     }
 
     pub(crate) fn set_stats_hook(&self, f: StatsHook) {
-        *self.stats_hook.lock().unwrap() = Some(f);
+        let _ = self.stats_hook.set(f);
+    }
+
+    pub(crate) fn redact_error(&self, message: &str) -> String {
+        self.redactor.scrub(message)
     }
 
     pub(crate) fn client(&self) -> Option<Client> {
@@ -236,8 +267,8 @@ impl Link {
     /// essentially means a URL or option configuration error.
     async fn dial(self: &Arc<Self>) -> Result<Client, Error> {
         let (servers, auth) = split_auth(&self.o.url)?;
+        self.connects_in_gen.store(0, Ordering::Release);
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.connects_by_gen.lock().unwrap().clear();
         let delay_link = Arc::downgrade(self);
         let mut co = ConnectOptions::new()
             .name(self.o.name.clone())
@@ -271,7 +302,7 @@ impl Link {
         // comma-separated list would always fail with "invalid port number".
         co.connect(servers)
             .await
-            .map_err(|e| Error::Nats(redact_error(&self.o.url, &e.to_string())))
+            .map_err(|e| Error::Nats(self.redact_error(&e.to_string())))
     }
 
     fn on_event(self: &Arc<Self>, generation: u64, ev: Event) {
@@ -282,12 +313,12 @@ impl Link {
         let topic = self.o.topic.as_str();
         match ev {
             Event::Connected => {
-                let n = {
-                    let mut m = self.connects_by_gen.lock().unwrap();
-                    let c = m.entry(generation).or_insert(0);
-                    *c += 1;
-                    *c
-                };
+                if generation != self.generation() {
+                    return;
+                }
+                let n = self.connects_in_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                *self.last_error.lock().unwrap() = None;
+                self.state_notify.notify_waiters();
                 let server = self
                     .client()
                     .map(|c| c.server_info().server_name)
@@ -308,25 +339,29 @@ impl Link {
                 warn!(client = %name, topic = %topic, sid, "[natslink] ⚠️ async error: slow consumer, messages dropped");
             }
             Event::ServerError(e) => {
-                warn!(client = %name, topic = %topic, err = %redact_error(&self.o.url, &e.to_string()), "[natslink] ⚠️ async error");
+                let redacted = self.redact_error(&e.to_string());
+                *self.last_error.lock().unwrap() = Some(redacted.clone());
+                warn!(client = %name, topic = %topic, err = %redacted, "[natslink] ⚠️ async error");
                 // async-nats keeps the server's subject (including case/quoting)
                 // only in Other. Publish errors and subject-less limits do not
                 // mean a subscription was rejected. The owner checks the exact
                 // decoded subject and current subscription generation.
                 if let ServerError::Other(message) = e {
                     if is_subscription_rejection(&message) {
-                        let hook = self.sub_rejected.lock().unwrap().clone();
-                        if let Some(hook) = hook {
+                        if let Some(hook) = self.sub_rejected.get() {
                             hook(generation, message);
                         }
                     }
                 }
             }
             Event::ClientError(ClientError::ServerNotInPool) => {
+                *self.last_error.lock().unwrap() = Some("server not in pool".into());
                 warn!(client = %name, topic = %topic, "[natslink] ⚠️ async error: server not in pool");
             }
             Event::ClientError(ClientError::Other(s)) => {
-                warn!(client = %name, topic = %topic, err = %redact_error(&self.o.url, &s), "[natslink] ⚠️ async error");
+                let redacted = self.redact_error(&s);
+                *self.last_error.lock().unwrap() = Some(redacted.clone());
+                warn!(client = %name, topic = %topic, err = %redacted, "[natslink] ⚠️ async error");
             }
             Event::LameDuckMode => {
                 info!(client = %name, topic = %topic, "[natslink] server entering lame duck mode");
@@ -371,8 +406,8 @@ impl Link {
         }
         state.active = true;
         let l = Arc::clone(self);
-        self.tasks
-            .spawn(async move { l.rebuild(initial_wait).await });
+        self.io
+            .spawn_tracked(&self.tasks, async move { l.rebuild(initial_wait).await });
     }
 
     /// Establish the initial connection. Stop and installation are ordered by
@@ -386,11 +421,12 @@ impl Link {
             if self.running.swap(true, Ordering::AcqRel) {
                 return Err(Error::AlreadyStarted);
             }
+            self.io.bind(&tokio::runtime::Handle::current());
             // Cancellation of a caller's wait must not leave running=true
             // without an initializer. Stop cancels and waits for this task.
             let (tx, rx) = tokio::sync::oneshot::channel();
             let l = Arc::clone(self);
-            self.tasks.spawn(async move {
+            self.io.spawn_tracked(&self.tasks, async move {
                 let result = l.start_inner().await;
                 let _ = tx.send(result);
             });
@@ -406,7 +442,14 @@ impl Link {
     }
 
     async fn start_inner(self: &Arc<Self>) -> Result<(), Error> {
-        info!(version = VERSION, role = self.role, client = %self.o.name, topic = %self.o.topic, "[natslink] starting");
+        info!(
+            version = VERSION,
+            go_reference = GO_REFERENCE_VERSION,
+            role = self.role,
+            client = %self.o.name,
+            topic = %self.o.topic,
+            "[natslink] starting"
+        );
         let _connecting = tokio::select! {
             biased;
             _ = self.done.cancelled() => return Err(Error::Stopped),
@@ -436,8 +479,8 @@ impl Link {
         }
         if let Some(interval) = self.o.report_interval.duration() {
             let l = Arc::clone(self);
-            self.tasks
-                .spawn(async move { l.report_loop(interval).await });
+            self.io
+                .spawn_tracked(&self.tasks, async move { l.report_loop(interval).await });
         }
         Ok(())
     }
@@ -459,6 +502,8 @@ impl Link {
         if let Some(old) = slot.replace(Arc::new(client)) {
             self.absorb(&old);
         }
+        drop(slot);
+        self.state_notify.notify_waiters();
         Ok(())
     }
 
@@ -473,6 +518,7 @@ impl Link {
                 None
             } else {
                 self.done.cancel();
+                self.state_notify.notify_waiters();
                 let client = slot.take();
                 if let Some(client) = &client {
                     self.absorb(client);
@@ -483,7 +529,7 @@ impl Link {
         if let Some(client) = first {
             self.tasks.close();
             let l = Arc::clone(self);
-            tokio::spawn(async move {
+            self.io.spawn(async move {
                 let _completion = l.stop_complete.clone().drop_guard();
                 let closing = async {
                     #[cfg(test)]
@@ -499,7 +545,7 @@ impl Link {
                             match result {
                                 Ok(Ok(())) => {}
                                 Ok(Err(err)) => {
-                                    warn!(client = %l.o.name, err = %redact_error(&l.o.url, &err.to_string()), "[natslink] ⚠️ flush failed on stop, buffered messages lost")
+                                    warn!(client = %l.o.name, err = %l.redact_error(&err.to_string()), "[natslink] ⚠️ flush failed on stop, buffered messages lost")
                                 }
                                 Err(err) => {
                                     warn!(client = %l.o.name, err = %err, "[natslink] ⚠️ flush failed on stop, buffered messages lost")
@@ -507,7 +553,7 @@ impl Link {
                             }
                         }
                         if let Err(err) = client.drain().await {
-                            warn!(client = %l.o.name, err = %redact_error(&l.o.url, &err.to_string()), "[natslink] connection drain failed on stop");
+                            warn!(client = %l.o.name, err = %l.redact_error(&err.to_string()), "[natslink] connection drain failed on stop");
                         }
                     }
                     // Serialize against a dial/setup before awaiting all tasks.
@@ -623,8 +669,7 @@ impl Link {
 
     pub(crate) fn stats(&self) -> Stats {
         let mut s = self.raw_stats();
-        let hook = self.stats_hook.lock().unwrap().clone();
-        if let Some(h) = hook {
+        if let Some(h) = self.stats_hook.get() {
             h(&mut s);
         }
         s
@@ -635,6 +680,10 @@ impl Link {
     pub(crate) async fn wait_connected(&self, timeout: Duration) -> Result<(), Error> {
         let deadline = Instant::now() + timeout;
         loop {
+            let notified = self.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             if self.is_stopped() {
                 return Err(Error::Stopped);
             }
@@ -652,17 +701,27 @@ impl Link {
                     Error::NotRunning
                 });
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 let status = self.stats().status;
-                return Err(Error::Nats(format!(
-                    "{} not connected within {:?} (status={status})",
-                    self.o.name, timeout
-                )));
+                let last_err = self.last_error.lock().unwrap().clone();
+                return Err(Error::Nats(match last_err {
+                    Some(err) => format!(
+                        "{} not connected within {:?} (status={status}, last_err={err})",
+                        self.o.name, timeout
+                    ),
+                    None => format!(
+                        "{} not connected within {:?} (status={status})",
+                        self.o.name, timeout
+                    ),
+                }));
             }
+            let sleep_for = (deadline - now).min(Duration::from_millis(20));
             tokio::select! {
                 biased;
                 _ = self.done.cancelled() => return Err(Error::Stopped),
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                _ = notified => {},
+                _ = tokio::time::sleep(sleep_for) => {},
             }
         }
     }
@@ -681,6 +740,8 @@ impl Link {
 
     fn report(&self) {
         let s = self.stats();
+        let queue = (s.queue_cap > 0).then(|| format!("{}/{}", s.queue_len, s.queue_cap));
+        let show_pause = s.paused || s.pauses > 0;
         info!(
             role = self.role,
             client = %self.o.name,
@@ -694,14 +755,14 @@ impl Link {
             in_bytes = %pretty_size(s.in_bytes),
             out_msgs = s.out_msgs,
             out_bytes = %pretty_size(s.out_bytes),
-            queue = %if s.queue_cap > 0 { format!("{}/{}", s.queue_len, s.queue_cap) } else { String::new() },
-            gated = s.gated,
-            deduped = s.deduped,
-            queue_dropped = s.queue_dropped,
-            paused = s.paused,
-            pauses = s.pauses,
-            diverged = s.diverged,
-            slow_consumers = s.slow_consumers,
+            queue = queue.as_deref(),
+            gated = (s.gated > 0).then_some(s.gated),
+            deduped = (s.deduped > 0).then_some(s.deduped),
+            queue_dropped = (s.queue_dropped > 0).then_some(s.queue_dropped),
+            paused = show_pause.then_some(s.paused),
+            pauses = show_pause.then_some(s.pauses),
+            diverged = (s.diverged > 0).then_some(s.diverged),
+            slow_consumers = (s.slow_consumers > 0).then_some(s.slow_consumers),
             "[natslink] status"
         );
         if !s.connected {
@@ -719,6 +780,55 @@ fn is_subscription_rejection(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_routes_setup_rebuild_report_and_owned_stop() {
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let io = runtime();
+        let caller = runtime();
+        let later = runtime();
+        let io_id = io.handle().id();
+        let (setup, setups) = std::sync::mpsc::channel();
+        let (report, reports) = std::sync::mpsc::channel();
+        let (closed, closes) = std::sync::mpsc::channel();
+        let mut options = test_link().o.clone();
+        options.report_interval = crate::ReportInterval::Every(Duration::from_millis(5));
+        let link = Link::with_runtime(
+            options,
+            "sub",
+            0,
+            0,
+            Arc::new(crate::runtime::TaskRuntime::new(Some(io.handle().clone()))),
+        );
+        link.set_setup(Arc::new(move |_, _| {
+            assert_eq!(tokio::runtime::Handle::current().id(), io_id);
+            setup.send(()).unwrap();
+            Box::pin(async { Ok(()) })
+        }));
+        link.set_stats_hook(Arc::new(move |_| {
+            assert_eq!(tokio::runtime::Handle::current().id(), io_id);
+            let _ = report.send(());
+        }));
+        *link.stop_test_hook.lock().unwrap() = Some(Arc::new(move || {
+            assert_eq!(tokio::runtime::Handle::current().id(), io_id);
+            closed.send(()).unwrap();
+            Box::pin(async {})
+        }));
+        caller.block_on(link.start()).unwrap();
+        setups.recv_timeout(Duration::from_secs(2)).unwrap();
+        reports.recv_timeout(Duration::from_secs(2)).unwrap();
+        later.block_on(async { link.request_rebuild_now() });
+        setups.recv_timeout(Duration::from_secs(4)).unwrap();
+        later.block_on(link.stop(false));
+        closes.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(link.tasks.is_empty());
+    }
 
     fn test_link() -> Arc<Link> {
         Link::new(
