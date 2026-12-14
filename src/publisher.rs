@@ -15,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::link::Link;
 use crate::mirror::{mirror_endpoint_name, validate_mirror_urls};
-use crate::redact::redact_error;
-use crate::{Error, Options, Stats, STOP_GRACE};
+use crate::runtime::TaskRuntime;
+use crate::{Error, Options, RuntimeOptions, Stats, STOP_GRACE};
 
 /// Configuration for one publishing connection.
 #[derive(Clone, Default)]
@@ -43,10 +43,20 @@ pub struct Publisher {
 
 impl Publisher {
     pub fn new(o: PublisherOptions) -> Result<Publisher, Error> {
+        Self::new_with_runtime(o, RuntimeOptions::default())
+    }
+
+    /// Creates a publisher with optional communication-runtime placement.
+    /// See [`RuntimeOptions`] for runtime ownership and startup requirements.
+    pub fn new_with_runtime(o: PublisherOptions, runtimes: RuntimeOptions) -> Result<Self, Error> {
+        Self::with_io(o, Arc::new(TaskRuntime::new(runtimes.io)))
+    }
+
+    fn with_io(o: PublisherOptions, io: Arc<TaskRuntime>) -> Result<Self, Error> {
         let opts = o.options.normalize("pub")?;
         Ok(Publisher {
             subject: async_nats::Subject::from(opts.topic.clone()),
-            link: Link::new(opts, "pub", 0, o.queue_capacity),
+            link: Link::with_runtime(opts, "pub", 0, o.queue_capacity, io),
             max_payload: o.max_payload,
         })
     }
@@ -55,7 +65,16 @@ impl Publisher {
     /// A singleton URL is exactly `PublisherPool::new(1, ...)`, including naming
     /// and synchronous publishing; multiple endpoints have independent send lines.
     pub fn new_mirrored(urls: Vec<String>, o: PublisherOptions) -> Result<PublisherPool, Error> {
-        PublisherPool::mirrored(urls, 1, o, true)
+        Self::new_mirrored_with_runtime(urls, o, RuntimeOptions::default())
+    }
+
+    /// Mirrored construction with the same runtime placement as [`Self::new_with_runtime`].
+    pub fn new_mirrored_with_runtime(
+        urls: Vec<String>,
+        o: PublisherOptions,
+        runtimes: RuntimeOptions,
+    ) -> Result<PublisherPool, Error> {
+        PublisherPool::mirrored(urls, 1, o, true, runtimes)
     }
 
     /// Establish the connection. A temporarily unreachable server is not an error (retries
@@ -122,6 +141,41 @@ impl Publisher {
             self.link.dropped.fetch_add(1, Ordering::Relaxed);
             return Err(Error::NoConn);
         };
+        self.publish_on_client(&client, data, count_full)
+    }
+
+    /// Single-snapshot fast path for pool pass 1: inspects connection state and
+    /// enqueues on the same `Arc<Client>` snapshot instead of locking `Link::client`
+    /// and bumping `Arc` reference counts twice per publish.
+    fn try_publish_if_connected(&self, data: &Bytes, count_full: bool) -> ConnectedPublish {
+        if self.link.is_stopped() || !self.link.is_running() {
+            return ConnectedPublish::Disconnected;
+        }
+        let Some(client) = self.link.client_snapshot() else {
+            return ConnectedPublish::Disconnected;
+        };
+        if client.connection_state() != async_nats::connection::State::Connected {
+            return ConnectedPublish::Disconnected;
+        }
+        if self.max_payload > 0 && data.len() > self.max_payload {
+            self.link.dropped.fetch_add(1, Ordering::Relaxed);
+            return ConnectedPublish::Failed(Error::Oversized {
+                size: data.len(),
+                max: self.max_payload,
+            });
+        }
+        match self.publish_on_client(&client, data.clone(), count_full) {
+            Ok(()) => ConnectedPublish::Sent,
+            Err(err) => ConnectedPublish::Failed(err),
+        }
+    }
+
+    fn publish_on_client(
+        &self,
+        client: &async_nats::Client,
+        data: Bytes,
+        count_full: bool,
+    ) -> Result<(), Error> {
         // async-nats' publish only sends into a bounded command channel; poll it once here:
         // Pending = queue full. Wrapped in `unconstrained` so an exhausted tokio cooperative
         // budget cannot make a free slot look like a full queue.
@@ -146,7 +200,7 @@ impl Publisher {
                     Err(Error::Nats(e.to_string()))
                 } else {
                     // Retain redaction for any future error kinds.
-                    Err(Error::Nats(redact_error(&self.link.o.url, &e.to_string())))
+                    Err(Error::Nats(self.link.redact_error(&e.to_string())))
                 }
             }
             None => {
@@ -173,7 +227,7 @@ impl Publisher {
                 match result {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(error)) if error.kind() == PublishErrorKind::Send => Err(Error::NoConn),
-                    Ok(Err(error)) => Err(Error::Nats(redact_error(&self.link.o.url, &error.to_string()))),
+                    Ok(Err(error)) => Err(Error::Nats(self.link.redact_error(&error.to_string()))),
                     Err(_) => Err(Error::BufferFull(self.link.client_capacity)),
                 }
             }
@@ -207,30 +261,54 @@ impl Publisher {
     }
 }
 
+enum ConnectedPublish {
+    Sent,
+    Disconnected,
+    Failed(Error),
+}
+
 // These bound only the mirror hand-off, independently of async-nats' own
 // command queue. Like Go v1.8.3, an in-flight send has already released its
 // reservation; a stalled endpoint may additionally retain that one payload.
 const MIRROR_QUEUE_ENTRIES: usize = 4096;
 const MIRROR_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_DIALS: usize = 8;
+const MAX_MIRROR_PUBLISHER_ENDPOINTS: usize = 5;
+const MAX_MIRROR_POOL_ENDPOINTS: usize = 64;
+const _: () = assert!(MAX_MIRROR_POOL_ENDPOINTS <= u16::MAX as usize);
 
-/// One shared immutable payload; every endpoint settles exactly once.
+/// One shared immutable payload; every endpoint settles with a single atomic RMW.
+/// Low 16 bits store `remaining`, high 16 bits store `failed` (endpoints <= 64).
 struct MirrorMessage {
     data: Bytes,
-    remaining: AtomicUsize,
-    failed: AtomicUsize,
-    endpoints: usize,
+    state: std::sync::atomic::AtomicU32,
+    endpoints: u32,
     dropped: Arc<AtomicU64>,
 }
 
 impl MirrorMessage {
-    fn settle(&self, failed: bool) {
-        if failed {
-            self.failed.fetch_add(1, Ordering::Relaxed);
+    fn new(data: Bytes, endpoints: usize, dropped: Arc<AtomicU64>) -> Self {
+        assert!(
+            endpoints <= MAX_MIRROR_POOL_ENDPOINTS,
+            "mirrored pool endpoint count {endpoints} exceeds {MAX_MIRROR_POOL_ENDPOINTS}"
+        );
+        Self {
+            data,
+            state: std::sync::atomic::AtomicU32::new(endpoints as u32),
+            endpoints: endpoints as u32,
+            dropped,
         }
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-            && self.failed.load(Ordering::Acquire) == self.endpoints
-        {
+    }
+
+    fn settle(&self, failed: bool) {
+        // Adding `(1 << 16) - 1` increments `failed` (high 16 bits) while
+        // decrementing `remaining` (low 16 bits > 0); `u32::MAX` (-1) only
+        // decrements `remaining`.
+        let delta = if failed { (1_u32 << 16) - 1 } else { u32::MAX };
+        let prev = self.state.fetch_add(delta, Ordering::AcqRel);
+        let rem_after = (prev & 0xffff) - 1;
+        let failed_after = (prev >> 16) + u32::from(failed);
+        if rem_after == 0 && failed_after == self.endpoints {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -361,12 +439,43 @@ impl SendQueue {
 type TestSend =
     Arc<dyn Fn(Bytes) -> futures::future::BoxFuture<'static, Result<(), Error>> + Send + Sync>;
 
+#[derive(Default)]
+struct CancelFlag {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelFlag {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// One endpoint's independent routing group and optional asynchronous send line.
 struct PubGroup {
     pubs: Vec<Publisher>,
     cursor: AtomicU64,
     queue: Option<Arc<SendQueue>>,
-    stop: CancellationToken,
+    stop: CancelFlag,
     cancel_send: CancellationToken,
     finished: CancellationToken,
     worker_started: AtomicBool,
@@ -375,7 +484,12 @@ struct PubGroup {
 }
 
 impl PubGroup {
+    #[cfg(test)]
     fn new(n: usize, o: &PublisherOptions) -> Result<Self, Error> {
+        Self::with_io(n, o, Arc::new(TaskRuntime::new(None)))
+    }
+
+    fn with_io(n: usize, o: &PublisherOptions, io: Arc<TaskRuntime>) -> Result<Self, Error> {
         if n == 0 {
             return Err(Error::Config(format!(
                 "pool size must be positive, got {n}"
@@ -387,7 +501,7 @@ impl PubGroup {
             let mut po = o.clone();
             po.options = base.clone();
             po.options.name = format!("{}-{i}", base.name);
-            pubs.push(Publisher::new(po)?);
+            pubs.push(Publisher::with_io(po, io.clone())?);
         }
         Ok(Self::from_publishers(pubs))
     }
@@ -397,7 +511,7 @@ impl PubGroup {
             pubs,
             cursor: AtomicU64::new(0),
             queue: None,
-            stop: CancellationToken::new(),
+            stop: CancelFlag::default(),
             cancel_send: CancellationToken::new(),
             finished: CancellationToken::new(),
             worker_started: AtomicBool::new(false),
@@ -440,22 +554,21 @@ impl PubGroup {
         let mut waiting = None;
         for i in 0..n {
             let p = &self.pubs[(start.wrapping_add(i) % n) as usize];
-            if !p.is_connected() {
-                if disconnected < fallback.len() {
-                    fallback[disconnected] = Some(p);
-                } else {
-                    extra.push(p);
+            match p.try_publish_if_connected(data, count_full) {
+                ConnectedPublish::Sent => return (Ok(()), None),
+                ConnectedPublish::Disconnected => {
+                    if disconnected < fallback.len() {
+                        fallback[disconnected] = Some(p);
+                    } else {
+                        extra.push(p);
+                    }
+                    disconnected += 1;
                 }
-                disconnected += 1;
-                continue;
-            }
-            match p.try_publish(data.clone(), count_full) {
-                Ok(()) => return (Ok(()), None),
-                Err(err @ Error::BufferFull(_)) => {
+                ConnectedPublish::Failed(err @ Error::BufferFull(_)) => {
                     waiting.get_or_insert(p);
                     last_err = err;
                 }
-                Err(err) => last_err = err,
+                ConnectedPublish::Failed(err) => last_err = err,
             }
         }
         for p in fallback.into_iter().flatten().chain(extra) {
@@ -508,10 +621,18 @@ impl PubGroup {
 
     async fn run_loop(&self) {
         let queue = self.queue.as_ref().unwrap();
+        let stop = self.stop.cancelled();
+        tokio::pin!(stop);
         loop {
+            if self.stop.is_cancelled() {
+                while let Some(copy) = queue.try_recv() {
+                    self.send(copy).await;
+                }
+                return;
+            }
             tokio::select! {
                 biased;
-                _ = self.stop.cancelled() => {
+                _ = &mut stop => {
                     while let Some(copy) = queue.try_recv() {
                         self.send(copy).await;
                     }
@@ -524,6 +645,7 @@ impl PubGroup {
 }
 
 struct PoolInner {
+    io: Arc<TaskRuntime>,
     pubs: Vec<Publisher>,
     groups: Vec<Arc<PubGroup>>,
     max_payload: usize,
@@ -549,14 +671,33 @@ pub struct PublisherPool {
 
 impl PublisherPool {
     pub fn new(n: usize, o: PublisherOptions) -> Result<Self, Error> {
-        let group = PubGroup::new(n, &o)?;
+        Self::new_with_runtime(n, o, RuntimeOptions::default())
+    }
+
+    /// Creates a pool whose links and mirrored senders use the selected I/O runtime.
+    pub fn new_with_runtime(
+        n: usize,
+        o: PublisherOptions,
+        runtimes: RuntimeOptions,
+    ) -> Result<Self, Error> {
+        let group = PubGroup::with_io(n, &o, Arc::new(TaskRuntime::new(runtimes.io)))?;
         Ok(Self::from_groups(vec![group], o.max_payload, false))
     }
 
     /// M endpoints, each with n connections (at most 64 endpoints). A single
     /// URL degrades exactly to the ordinary synchronous pool and plain names.
     pub fn new_mirrored(urls: Vec<String>, n: usize, o: PublisherOptions) -> Result<Self, Error> {
-        Self::mirrored(urls, n, o, false)
+        Self::new_mirrored_with_runtime(urls, n, o, RuntimeOptions::default())
+    }
+
+    /// Mirrored construction with the same runtime placement as [`Self::new_with_runtime`].
+    pub fn new_mirrored_with_runtime(
+        urls: Vec<String>,
+        n: usize,
+        o: PublisherOptions,
+        runtimes: RuntimeOptions,
+    ) -> Result<Self, Error> {
+        Self::mirrored(urls, n, o, false, runtimes)
     }
 
     fn mirrored(
@@ -564,9 +705,14 @@ impl PublisherPool {
         n: usize,
         mut o: PublisherOptions,
         single_member: bool,
+        runtimes: RuntimeOptions,
     ) -> Result<Self, Error> {
         validate_mirror_urls(&urls)?;
-        let maximum = if single_member { 5 } else { 64 };
+        let maximum = if single_member {
+            MAX_MIRROR_PUBLISHER_ENDPOINTS
+        } else {
+            MAX_MIRROR_POOL_ENDPOINTS
+        };
         if urls.len() > maximum {
             return Err(Error::Config(format!(
                 "mirrored publisher{} allows at most {maximum} endpoints, got {}",
@@ -576,8 +722,9 @@ impl PublisherPool {
         }
         if urls.len() == 1 {
             o.options.url = urls.into_iter().next().unwrap();
-            return Self::new(n, o);
+            return Self::new_with_runtime(n, o, runtimes);
         }
+        let io = Arc::new(TaskRuntime::new(runtimes.io));
         let mut groups = Vec::with_capacity(urls.len());
         for (endpoint, url) in urls.into_iter().enumerate() {
             let mut options = o.clone();
@@ -585,9 +732,9 @@ impl PublisherPool {
             options.options.name =
                 mirror_endpoint_name(&o.options.name, "pub", &o.options.topic, endpoint);
             let group = if single_member {
-                PubGroup::from_publishers(vec![Publisher::new(options)?])
+                PubGroup::from_publishers(vec![Publisher::with_io(options, io.clone())?])
             } else {
-                PubGroup::new(n, &options)?
+                PubGroup::with_io(n, &options, io.clone())?
             };
             groups.push(group);
         }
@@ -611,6 +758,16 @@ impl PublisherPool {
         entries: usize,
         bytes: usize,
     ) -> Self {
+        assert!(
+            !asynchronous || groups.len() <= MAX_MIRROR_POOL_ENDPOINTS,
+            "mirrored pool endpoint count {} exceeds {MAX_MIRROR_POOL_ENDPOINTS}",
+            groups.len()
+        );
+        let io = groups
+            .first()
+            .and_then(|group| group.pubs.first())
+            .map(|publisher| publisher.link.io.clone())
+            .unwrap_or_else(|| Arc::new(TaskRuntime::new(None)));
         if asynchronous {
             for group in &mut groups {
                 group.enable_async(entries, bytes);
@@ -622,6 +779,7 @@ impl PublisherPool {
             .collect();
         Self {
             inner: Arc::new(PoolInner {
+                io,
                 pubs,
                 groups: groups.into_iter().map(Arc::new).collect(),
                 max_payload,
@@ -640,11 +798,16 @@ impl PublisherPool {
     /// At most eight dials in flight, interleaved across endpoints. Failure
     /// waits for late finishers and rolls back every successful member.
     pub async fn start(&self) -> Result<(), Error> {
-        if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(Error::Stopped);
-        }
-        if self.inner.started.swap(true, Ordering::AcqRel) {
-            return Err(Error::AlreadyStarted);
+        {
+            // Bind before Stop can register cleanup on another caller's runtime.
+            let _guard = self.inner.lifecycle.write().unwrap();
+            if self.inner.stopped.load(Ordering::Acquire) {
+                return Err(Error::Stopped);
+            }
+            if self.inner.started.swap(true, Ordering::AcqRel) {
+                return Err(Error::AlreadyStarted);
+            }
+            self.inner.io.bind(&tokio::runtime::Handle::current());
         }
         // Starting is single-shot, so cancellation of this waiter must not
         // abandon late dials, successful members or sender registration. The
@@ -652,7 +815,9 @@ impl PublisherPool {
         let pool = Self {
             inner: self.inner.clone(),
         };
-        tokio::spawn(async move { pool.start_owned().await })
+        self.inner
+            .io
+            .spawn(async move { pool.start_owned().await })
             .await
             .map_err(|_| Error::Nats("publisher pool initialization task failed".into()))?
     }
@@ -707,7 +872,7 @@ impl PublisherPool {
         if self.inner.asynchronous {
             for group in &self.inner.groups {
                 group.worker_started.store(true, Ordering::Release);
-                tokio::spawn(group.clone().run());
+                self.inner.io.spawn(group.clone().run());
             }
         }
         self.inner.running.store(true, Ordering::Release);
@@ -743,7 +908,7 @@ impl PublisherPool {
             self.inner.running.store(false, Ordering::Release);
             if !self.inner.stop_started.swap(true, Ordering::AcqRel) {
                 let inner = self.inner.clone();
-                tokio::spawn(async move {
+                self.inner.io.spawn(async move {
                     let _done = inner.stop_done.clone().drop_guard();
                     if inner.asynchronous {
                         for group in &inner.groups {
@@ -845,13 +1010,11 @@ impl PublisherPool {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
             return Err(Error::QueueFull);
         }
-        let message = Arc::new(MirrorMessage {
+        let message = Arc::new(MirrorMessage::new(
             data,
-            remaining: AtomicUsize::new(self.inner.groups.len()),
-            failed: AtomicUsize::new(0),
-            endpoints: self.inner.groups.len(),
-            dropped: self.inner.dropped.clone(),
-        });
+            self.inner.groups.len(),
+            self.inner.dropped.clone(),
+        ));
         let mut accepted = 0;
         for (index, group) in self.inner.groups.iter().enumerate() {
             let queue = group.queue.as_ref().unwrap();
@@ -896,6 +1059,23 @@ impl PublisherPool {
     pub fn dropped(&self) -> u64 {
         self.inner.dropped.load(Ordering::Relaxed)
     }
+
+    /// Endpoint send-queue copies discarded across mirrored endpoints (queue
+    /// full by entries/bytes, or still queued when Stop gave up on a stalled
+    /// send task), summed once per endpoint rather than once per member.
+    /// Always 0 for plain (single-endpoint) pools.
+    pub fn queue_dropped(&self) -> u64 {
+        if !self.inner.asynchronous {
+            return 0;
+        }
+        self.inner
+            .groups
+            .iter()
+            .filter_map(|group| group.queue.as_ref())
+            .map(|queue| queue.dropped.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub fn stats(&self) -> Vec<Stats> {
         self.inner.pubs.iter().map(Publisher::stats).collect()
     }
@@ -1339,6 +1519,21 @@ mod tests {
             Err(Error::NotRunning)
         ));
         assert_eq!(mirror.dropped(), 1);
+        assert_eq!(single_pool.queue_dropped(), 0);
+        pool.inner.groups[0]
+            .queue
+            .as_ref()
+            .unwrap()
+            .dropped
+            .store(4, Ordering::Relaxed);
+        pool.inner.groups[1]
+            .queue
+            .as_ref()
+            .unwrap()
+            .dropped
+            .store(9, Ordering::Relaxed);
+        // Summed once per endpoint (4 + 9 = 13), not multiplied by 10 members per endpoint.
+        assert_eq!(pool.queue_dropped(), 13);
     }
 
     #[tokio::test]
@@ -1475,13 +1670,11 @@ mod tests {
         let dropped = Arc::new(AtomicU64::new(0));
         assert!(queue.reserve(4));
         queue.close_and_drain();
-        let message = Arc::new(MirrorMessage {
-            data: Bytes::from_static(b"test"),
-            remaining: AtomicUsize::new(1),
-            failed: AtomicUsize::new(0),
-            endpoints: 1,
-            dropped: dropped.clone(),
-        });
+        let message = Arc::new(MirrorMessage::new(
+            Bytes::from_static(b"test"),
+            1,
+            dropped.clone(),
+        ));
         queue
             .enqueue(MirrorCopy(Some(message)))
             .expect_err("closed queue must reject")

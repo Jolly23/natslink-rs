@@ -1,6 +1,9 @@
 //! Log / error redaction: the userinfo of a NATS URL (token or user:pass) never reaches the logs.
 //! Same rules as the Go version's `redaction.go` / `redactURL`.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, RwLock};
+
 /// Replaces the credentials in a NATS URL (token / user:pass in the userinfo segment) with `***`.
 /// Supports comma-separated multi-server URLs; a malformed entry that looks like it carries
 /// credentials is masked entirely: better to show less than to leak.
@@ -29,10 +32,97 @@ pub fn redact_url(raw: &str) -> String {
     out.join(",")
 }
 
-/// Extracts every secret that must be masked from the raw URL (verbatim, URL-decoded, and the two
-/// halves of a split `user:pass`).
+/// Precomputed redaction material for one configured URL. Stored directly on each `Link` and
+/// cached globally for free-standing `redact_error` calls so error/disconnect windows never
+/// re-parse URLs or rebuild escaped credential permutations on every failure.
+pub(crate) struct Redactor {
+    raw_url: String,
+    redacted_url: String,
+    quoted_raw: Vec<String>,
+    secrets: Vec<String>,
+}
+
+static REDACTOR_CACHE: LazyLock<RwLock<HashMap<String, Arc<Redactor>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+impl Redactor {
+    pub(crate) fn for_url(raw_url: &str) -> Arc<Self> {
+        if let Some(existing) = REDACTOR_CACHE.read().unwrap().get(raw_url) {
+            return Arc::clone(existing);
+        }
+        let built = Arc::new(Self::build(raw_url));
+        REDACTOR_CACHE
+            .write()
+            .unwrap()
+            .entry(raw_url.to_owned())
+            .or_insert_with(|| Arc::clone(&built))
+            .clone()
+    }
+
+    fn build(raw_url: &str) -> Self {
+        let redacted_url = redact_url(raw_url);
+        let quoted_raw = if raw_url.is_empty() {
+            Vec::new()
+        } else {
+            escaped_forms(raw_url)
+                .into_iter()
+                .filter(|q| q != raw_url)
+                .collect()
+        };
+        Self {
+            raw_url: raw_url.to_owned(),
+            redacted_url,
+            quoted_raw,
+            secrets: secrets_of(raw_url),
+        }
+    }
+
+    pub(crate) fn scrub(&self, message: &str) -> String {
+        let mut m: Option<String> = None;
+
+        if !self.raw_url.is_empty() {
+            let cur = m.as_deref().unwrap_or(message);
+            if cur.contains(&self.raw_url) {
+                m = Some(cur.replace(&self.raw_url, &self.redacted_url));
+            }
+            for q in &self.quoted_raw {
+                let cur = m.as_deref().unwrap_or(message);
+                if cur.contains(q.as_str()) {
+                    m = Some(cur.replace(q.as_str(), &self.redacted_url));
+                }
+            }
+        }
+
+        let cur = m.as_deref().unwrap_or(message);
+        if cur.contains("://") {
+            let scrubbed = redact_urls_in_text(cur);
+            if scrubbed != cur {
+                m = Some(scrubbed);
+            }
+        }
+
+        for secret in &self.secrets {
+            let cur = m.as_deref().unwrap_or(message);
+            if cur.contains(secret.as_str()) {
+                m = Some(cur.replace(secret.as_str(), "***"));
+            }
+        }
+
+        m.unwrap_or_else(|| message.to_owned())
+    }
+}
+
+/// Extracts every secret that must be masked from the raw URL (verbatim, URL-decoded,
+/// percent-encoded, escaped, and the two halves of a split `user:pass`).
 fn secrets_of(raw_url: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
     let mut secrets = Vec::new();
+    let mut record = |s: String| {
+        if !s.is_empty() && seen.insert(s.clone()) {
+            secrets.push(s);
+        }
+    };
+
     for part in raw_url.split(',') {
         let part = part.trim();
         let Some(at) = part.rfind('@') else { continue };
@@ -41,30 +131,44 @@ fn secrets_of(raw_url: &str) -> Vec<String> {
             _ => 0,
         };
         let auth = &part[start..at];
-        let mut cands = vec![auth.to_string()];
+        let mut base = vec![auth.to_string()];
         // Split before decoding, just like authentication: a percent-escaped
         // colon is part of a username or token, not the password separator.
         if let Some((user, password)) = auth.split_once(':') {
-            cands.push(user.to_string());
-            cands.push(password.to_string());
+            base.push(user.to_string());
+            base.push(password.to_string());
         }
-        for candidate in cands.clone() {
-            if let Some(decoded) = percent_decode(&candidate) {
+        let mut cands = base.clone();
+        for candidate in &base {
+            if let Some(decoded) = percent_decode(candidate) {
                 cands.push(decoded);
+            }
+        }
+        // Also generate percent-encoded forms (matching Go's PathEscape / QueryEscape)
+        // so raw special characters or non-canonical hex case re-rendered by a URL parser
+        // never slip past redaction.
+        let snapshot = cands.clone();
+        for candidate in &snapshot {
+            let upper = percent_encode_userinfo(candidate, true);
+            if upper != *candidate {
+                cands.push(upper);
+            }
+            let lower = percent_encode_userinfo(candidate, false);
+            if lower != *candidate {
+                cands.push(lower);
             }
         }
         // Errors may quote a credential independently of its URL. Cover the
         // runtime's escaped forms, including a second layer of Debug wrapping.
-        for candidate in cands.clone() {
-            for escaped in escaped_forms(&candidate) {
-                cands.extend(escaped_forms(&escaped));
-                cands.push(escaped);
+        let snapshot = cands.clone();
+        for candidate in &snapshot {
+            for escaped in escaped_forms(candidate) {
+                for twice in escaped_forms(&escaped) {
+                    record(twice);
+                }
+                record(escaped);
             }
-        }
-        for c in cands {
-            if !c.is_empty() && !secrets.contains(&c) {
-                secrets.push(c);
-            }
+            record(candidate.clone());
         }
     }
     // Mask the whole credential before any shorter username/password fragment.
@@ -79,6 +183,20 @@ fn escaped_forms(value: &str) -> [String; 3] {
         value.escape_default().to_string(),
         value.escape_unicode().to_string(),
     ]
+}
+
+fn percent_encode_userinfo(value: &str, upper_hex: bool) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if upper_hex {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
 }
 
 pub(crate) fn percent_decode(s: &str) -> Option<String> {
@@ -105,21 +223,19 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Masks every URL and credential in an underlying error message. First the whole URL, then any
-/// URL of the form `nats://` / `tls://` / `ws(s)://`, and finally the credentials on their own
-/// (parse errors from an invalid port / percent sign echo the raw input back, so masking the outer
-/// URL alone is not enough).
+/// Masks every URL and credential in an underlying error message. First the whole URL (and its
+/// quoted forms), then any URL of the form `nats://` / `tls://` / `ws(s)://`, and finally the
+/// credentials on their own (parse errors from an invalid port / percent sign echo the raw input
+/// back, so masking the outer URL alone is not enough).
 pub fn redact_error(raw_url: &str, message: &str) -> String {
-    let mut m = message.replace(raw_url, &redact_url(raw_url));
-    m = redact_urls_in_text(&m);
-    for secret in secrets_of(raw_url) {
-        m = m.replace(&secret, "***");
-    }
-    m
+    Redactor::for_url(raw_url).scrub(message)
 }
 
 /// Masks the userinfo of any `scheme://...@host` URL in the text (hand-written scan, no regex
-/// dependency).
+/// dependency). Quotes and backslashes are deliberately NOT delimiters: stopping at `"` or `'`
+/// would cut short a quoted or escaped credential before reaching `@` and leak it (matching Go's
+/// `(?:nats|tls|wss?)://[^\s<>]+` rule). `redact_url` only rewrites between `://` and the last
+/// `@`, preserving any trailing punctuation after the host/port.
 fn redact_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -131,7 +247,7 @@ fn redact_urls_in_text(text: &str) -> String {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
         let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
             .unwrap_or(tail.len());
         out.push_str(&redact_url(&tail[..end]));
         rest = &tail[end..];
@@ -174,11 +290,23 @@ mod tests {
             assert!(!r.contains(leak), "{leak} leaked: {r}");
         }
         assert!(r.contains("nats://***@h:4222"), "{r}");
-        // other URLs in the text are masked too
+        // other URLs in the text are masked too, even when their userinfo carries quotes
         assert_eq!(
             redact_error("nats://h", "see nats://abc@x:1 now"),
             "see nats://***@x:1 now"
         );
+        assert_eq!(
+            redact_error("nats://h", r#"dial "nats://sec"ret@x:1": refused"#),
+            r#"dial "nats://***@x:1": refused"#
+        );
+        assert_eq!(
+            redact_error("nats://h", "dial 'nats://sec'ret@x:1': refused"),
+            "dial 'nats://***@x:1': refused"
+        );
+        // raw special characters re-rendered in percent-encoded form are masked too
+        let raw_quote = "nats://Q1\"\nQ2@localhost:4222";
+        let r_enc = redact_error(raw_quote, "rejected userinfo Q1%22%0AQ2 and Q1%22%0aQ2");
+        assert!(!r_enc.contains("Q1") && !r_enc.contains("Q2"), "{r_enc}");
         assert_eq!(redact_error("nats://h", "plain"), "plain");
     }
 

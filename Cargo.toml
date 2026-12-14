@@ -1,6 +1,6 @@
 [package]
 name = "natslink"
-version = "1.8.4"
+version = "1.9.0"
 edition = "2021"
 rust-version = "1.91"
 description = "One NATS connection bound to one subject, as a self-healing unit (Rust port of github.com/Jolly23/natslink)"
@@ -15,9 +15,9 @@ publish = false
 # empty [workspace] makes this crate its own root.
 [package.metadata.go-reference]
 module = "github.com/Jolly23/natslink"
-version = "v1.8.4"
-revision = "d89b206c94c26580371cf72f05a8add300c78b87"
-checksum = "h1:5Q8Pj9zZxmm2ckeW3C3vRK4dmfaQ30zmJUbZkz1KKFk="
+version = "v1.9.0"
+revision = "3599421364061699afe28dc79e8ae9230ca4b114"
+checksum = "h1:sh7KBQSiCN0bVE1RLjID4T8eSsZERyT0bBGkLeeeigA="
 
 [workspace]
 
